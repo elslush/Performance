@@ -13,7 +13,7 @@ public class SpanSplitEnumeratorBench
     [Params(128, 1_024, 8_192)]
     public int Length;
 
-    [Params(0.05, 0.20)]
+    [Params(0.002, 0.05, 0.20)]
     public double SeparatorRatio;
 
     private string _input = string.Empty;
@@ -31,6 +31,19 @@ public class SpanSplitEnumeratorBench
         foreach (var segment in new SpanSplitEnumerator<char>(_input.AsSpan(), ','))
         {
             total += segment.Length;
+        }
+
+        return total;
+    }
+
+    [Benchmark(Description = "MemoryExtensions.Split(',')")]
+    public int MemoryExtensionsSplit()
+    {
+        int total = 0;
+        var input = _input.AsSpan();
+        foreach (Range segment in input.Split(','))
+        {
+            total += input[segment].Length;
         }
 
         return total;

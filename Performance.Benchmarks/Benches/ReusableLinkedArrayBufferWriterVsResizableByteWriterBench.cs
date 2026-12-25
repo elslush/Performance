@@ -28,7 +28,9 @@ public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBench
         _linkedWriter = new(useFirstBuffer: false, pinned: false);
     }
 
-    [IterationCleanup]
+    // Not an iteration cleanup: that would limit BenchmarkDotNet to one call per iteration, which is too
+    // short to time. Each benchmark resets what it uses instead.
+    [GlobalCleanup]
     public void Cleanup()
     {
         _resizableWriter.Reset();
@@ -38,6 +40,7 @@ public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBench
     [Benchmark(Baseline = true, Description = "Resizable.Write(chunked)")]
     public int Resizable_WriteChunked()
     {
+        _resizableWriter.Reset();
         for (int offset = 0; offset < _source.Length; offset += ChunkSize)
         {
             int count = Math.Min(ChunkSize, _source.Length - offset);
@@ -50,6 +53,7 @@ public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBench
     [Benchmark(Description = "Linked.Write(chunked)")]
     public int Linked_WriteChunked()
     {
+        _linkedWriter.Reset();
         for (int offset = 0; offset < _source.Length; offset += ChunkSize)
         {
             int count = Math.Min(ChunkSize, _source.Length - offset);
@@ -62,6 +66,7 @@ public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBench
     [Benchmark(Description = "Resizable.GetSpan+Advance(chunked)")]
     public int Resizable_WriteSpanAdvanceChunked()
     {
+        _resizableWriter.Reset();
         for (int offset = 0; offset < _source.Length; offset += ChunkSize)
         {
             int count = Math.Min(ChunkSize, _source.Length - offset);
@@ -76,6 +81,7 @@ public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBench
     [Benchmark(Description = "Linked.GetSpan+Advance(chunked)")]
     public int Linked_WriteSpanAdvanceChunked()
     {
+        _linkedWriter.Reset();
         for (int offset = 0; offset < _source.Length; offset += ChunkSize)
         {
             int count = Math.Min(ChunkSize, _source.Length - offset);

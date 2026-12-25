@@ -1,4 +1,6 @@
 ﻿using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 
 namespace Performance.Enumerators;
 
@@ -26,8 +28,10 @@ namespace Performance.Enumerators;
 ///   split semantics.
 /// </para>
 /// <para>
-/// - Time complexity: O(n). The implementation advances through the span and uses
-///   <see cref="MemoryExtensions.IndexOf"/>  which is vectorized for primitives.</para>
+/// - Time complexity: O(n). Separators far apart are found with <see cref="MemoryExtensions.IndexOf"/>. When one
+///   follows closely, the next 64 elements are searched at once, for the element types of one or two bytes that
+///   text and protocols use. Many short segments then cost far less than one search each.
+/// </para>
 /// </remarks>
 /// <example>
 /// <code>
@@ -42,22 +46,19 @@ namespace Performance.Enumerators;
 public ref struct SpanSplitEnumerator<T> where T : IEquatable<T>
 {
     private readonly ReadOnlySpan<T> _span;
-    private readonly T _separator;
-    private int _currentIndex;
-    private const int NoMatchFound = -1;
-    private const int FirstElement = 0;
-
-
+    private Separator _separator;
+    private SegmentScanner _scanner;
 
     /// <summary>
     /// Initializes a new enumerator over <paramref name="span"/> splitting by <paramref name="separator"/>.
     /// </summary>
     public SpanSplitEnumerator(ReadOnlySpan<T> span, T separator)
     {
+        // Clears everything at once. Clearing the scanner on its own takes several small writes, and the copy that
+        // foreach makes right afterwards would have to wait for them, longer than it takes to split a short text.
+        this = default;
         _span = span;
-        _separator = separator;
-        _currentIndex = 0;
-        Current = default;
+        _separator = new Separator(separator);
     }
 
     /// <summary>
@@ -76,20 +77,49 @@ public ref struct SpanSplitEnumerator<T> where T : IEquatable<T>
     /// </summary>
     public bool MoveNext()
     {
-        if (_currentIndex > _span.Length)
-            return false;
+        if (!_scanner.MoveNext(_span, ref _separator, out int start, out int end)) return false;
 
-        var remainingSpan = _span[_currentIndex..];
-        int index = remainingSpan.IndexOf(_separator);
-        if (index == NoMatchFound)
+        Current = _span[start..end];
+        return true;
+    }
+
+    private readonly struct Separator(T separator) : ISeparators<T>
+    {
+        public bool PrepareBlocks() => Block.IsText<T>();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ulong Read(ReadOnlySpan<T> text, int start) => Block.Read(text, start, new Reader(separator)).Separators;
+
+        public int IndexIn(ReadOnlySpan<T> text) => text.IndexOf(separator);
+    }
+
+    private struct Reader(T separator) : IBlockReader<T>
+    {
+        public ulong Separators;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Read(T element, int position)
         {
-            Current = remainingSpan;
-            _currentIndex = _span.Length + 1; // Move past the end
-            return true;
+            if (element.Equals(separator)) Separators |= 1UL << position;
         }
 
-        Current = remainingSpan.Slice(FirstElement, index);
-        _currentIndex += index + 1;
-        return true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Read(ReadOnlySpan<T> elements, int position) => Separators |= Block.Place(Find(elements), position);
+
+        /// <summary>Sets all bits of each byte whose element is the separator.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private readonly Vector128<byte> Find(ReadOnlySpan<T> elements)
+        {
+            if (Unsafe.SizeOf<T>() == sizeof(byte))
+            {
+                return Vector128.Equals(Vector128.Create(Block.As<T, byte>(elements)), Vector128.Create(Unsafe.BitCast<T, byte>(separator)));
+            }
+
+            var units = Block.As<T, ushort>(elements);
+            var wanted = Vector128.Create(Unsafe.BitCast<T, ushort>(separator));
+            return Vector128.Narrow(
+                Vector128.Equals(Vector128.Create(units), wanted),
+                Vector128.Equals(Vector128.Create(units[Vector128<ushort>.Count..]), wanted));
+        }
     }
 }

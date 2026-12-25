@@ -1,7 +1,6 @@
 ﻿using System;
 using System.Buffers;
 using System.Diagnostics;
-using System.Numerics;
 using System.Runtime.CompilerServices;
 
 namespace Performance.Buffers;
@@ -23,9 +22,15 @@ public sealed class ResizableSpanWriter<T> : IBufferWriter<T>, IMemoryOwner<T>
     /// </summary>
     private readonly ArrayPool<T> _pool;
     /// <summary>
-    /// Default minimum reservation when callers request size hint 0.
+    /// The least free space offered when a caller asks for a buffer without giving a size.
     /// </summary>
     private const int DefaultSizeHint = 8;
+
+    /// <summary>
+    /// The least room a writer without an initial capacity starts with. Small payloads then fit at once
+    /// instead of growing step by step.
+    /// </summary>
+    private const int FirstCapacity = 256;
 
     /// <summary>
     /// The number of items written to the buffer; the current position of the writer.
@@ -83,6 +88,45 @@ public sealed class ResizableSpanWriter<T> : IBufferWriter<T>, IMemoryOwner<T>
             Array.Clear(_array, 0, _index);
         _index = 0;
         _available = 0;
+    }
+
+    /// <summary>
+    /// Hands the written items over to the caller without copying them, and leaves the writer empty.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The memory of the returned owner is exactly the written items. That differs from the writer itself, whose
+    /// <see cref="IMemoryOwner{T}.Memory"/> is the whole rented array, including the unused rest.
+    /// </para>
+    /// <para>
+    /// The writer can be used again at once and is independent of the owner: either can be disposed first. It
+    /// starts over like a new writer without an initial capacity, so the next write rents another array. Any
+    /// reservation is dropped, and spans or memory obtained from the writer earlier must no longer be used.
+    /// </para>
+    /// <para>
+    /// Disposing the owner returns the array to the pool of this writer, cleared if it may hold references. It
+    /// may be disposed more than once and from several threads. An owner that is never disposed does no harm:
+    /// its array is garbage collected instead of being reused.
+    /// </para>
+    /// <para>
+    /// If nothing has been written, the memory is empty, and an array the writer had already rented goes back to
+    /// the pool right away.
+    /// </para>
+    /// </remarks>
+    /// <returns>The owner of the written items. Its memory throws <see cref="ObjectDisposedException"/> once disposed.</returns>
+    /// <exception cref="ObjectDisposedException">The writer has been disposed.</exception>
+    public IMemoryOwner<T> Detach()
+    {
+        ThrowIfDisposed();
+        var array = _array!;
+        var isEmpty = _index == 0;
+        var owner = new PooledArrayOwner<T>(_pool, isEmpty ? [] : array, _index);
+
+        _array = [];
+        _index = 0;
+        _available = 0;
+        if (isEmpty) ReturnToPool(array);
+        return owner;
     }
 
     /// <summary>
@@ -147,27 +191,25 @@ public sealed class ResizableSpanWriter<T> : IBufferWriter<T>, IMemoryOwner<T>
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// A positive <paramref name="sizeHint"/> returns exactly that many items. Zero returns all the free space.
+    /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Memory<T> GetMemory(int sizeHint = 0)
     {
-        ArgumentOutOfRangeException.ThrowIfNegative(sizeHint);
-        if (sizeHint == 0) sizeHint = DefaultSizeHint;
-        Grow(sizeHint);
-
-        _available = sizeHint;
-        return new Memory<T>(_array, _index, sizeHint);
+        Reserve(sizeHint);
+        return new Memory<T>(_array, _index, _available);
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// A positive <paramref name="sizeHint"/> returns exactly that many items. Zero returns all the free space.
+    /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Span<T> GetSpan(int sizeHint = 0)
     {
-        ArgumentOutOfRangeException.ThrowIfNegative(sizeHint);
-        if (sizeHint == 0) sizeHint = DefaultSizeHint;
-        Grow(sizeHint);
-
-        _available = sizeHint;
-        return new Span<T>(_array, _index, sizeHint);
+        Reserve(sizeHint);
+        return new Span<T>(_array, _index, _available);
     }
 
     /// <summary>
@@ -212,9 +254,30 @@ public sealed class ResizableSpanWriter<T> : IBufferWriter<T>, IMemoryOwner<T>
     private void Copy(ReadOnlySpan<T> items)
     {
         _available = 0;
-        Grow(items.Length);
-        items.CopyTo(new Span<T>(_array, _index, items.Length));
-        _index += items.Length;
+        ThrowIfDisposed();
+        var newIndex = checked(_index + items.Length);
+        if (newIndex <= _array!.Length)
+        {
+            items.CopyTo(new Span<T>(_array, _index, items.Length));
+        }
+        else
+        {
+            var replaced = Expand(newIndex);
+            items.CopyTo(new Span<T>(_array, _index, items.Length));
+            ReturnToPool(replaced); // Only now: items may be a slice of this very array.
+        }
+        _index = newIndex;
+    }
+
+    /// <summary>
+    /// Makes room for the caller's next write and records how much of it Advance may consume.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Reserve(int sizeHint)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(sizeHint);
+        Grow(sizeHint == 0 ? DefaultSizeHint : sizeHint);
+        _available = sizeHint == 0 ? _array!.Length - _index : sizeHint;
     }
 
     /// <summary>
@@ -226,35 +289,40 @@ public sealed class ResizableSpanWriter<T> : IBufferWriter<T>, IMemoryOwner<T>
     {
         ThrowIfDisposed();
         var newIndex = checked(_index + size);
-        var array = _array!;
-        if (newIndex <= array.Length) return;
+        if (newIndex <= _array!.Length) return;
 
-        var nextPow2 = BitOperations.RoundUpToPowerOf2((uint)newIndex);
-        if (nextPow2 > int.MaxValue)
-            throw new OverflowException($"Required buffer size {nextPow2} exceeds maximum array length.");
+        ReturnToPool(Expand(newIndex));
+    }
 
-        var newBuffer = _pool.Rent((int)nextPow2);
-        if (_index > 0)
-        {
-            new ReadOnlySpan<T>(array, 0, _index).CopyTo(newBuffer);
-        }
-
-        if (array.Length > 0)
-        {
-            _pool.Return(array, RuntimeHelpers.IsReferenceOrContainsReferences<T>());
-        }
-
+    /// <summary>
+    /// Moves the written data to an array with room for <paramref name="required"/> items.
+    /// </summary>
+    /// <returns>The replaced array, to pass to <see cref="ReturnToPool"/> once nothing reads from it.</returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private T[] Expand(int required)
+    {
+        var replaced = _array!;
+        if (replaced.Length == 0) required = Math.Max(required, FirstCapacity);
+        var newBuffer = _pool.Rent(MathEx.PowerOfTwoCapacity(required));
+        new ReadOnlySpan<T>(replaced, 0, _index).CopyTo(newBuffer);
         _array = newBuffer;
+        return replaced;
+    }
+
+    /// <summary>
+    /// Hands an array back to the pool, unless it is the empty one a new writer starts with. Arrays that
+    /// may hold references are cleared, so the pool does not keep those objects alive.
+    /// </summary>
+    private void ReturnToPool(T[] array)
+    {
+        if (array.Length > 0) _pool.Return(array, RuntimeHelpers.IsReferenceOrContainsReferences<T>());
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
         if (_array is null) return;
-        if (_array.Length > 0)
-        {
-            _pool.Return(_array, RuntimeHelpers.IsReferenceOrContainsReferences<T>());
-        }
+        ReturnToPool(_array);
         _array = null;
         _available = 0;
     }

@@ -1,5 +1,7 @@
-﻿using System.Buffers;
+﻿using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace Performance.Enumerators;
 
@@ -9,17 +11,15 @@ namespace Performance.Enumerators;
 /// </summary>
 /// <remarks>
 /// <para>
-/// - **Whitespace definition:** Unicode-correct (<see cref="char.IsWhiteSpace(char)"/>), with an ASCII fast path for
-///   common separators (<c>' '</c>, <c>'\t'</c>, <c>'\r'</c>, <c>'\n'</c>, <c>'\f'</c>).
+/// - **Whitespace definition:** Unicode-correct: exactly the characters <see cref="char.IsWhiteSpace(char)"/> accepts.
 /// </para>
 /// <para>
 /// - **No empty tokens:** Consecutive whitespace is coalesced; leading/trailing whitespace is skipped.
 /// </para>
 /// <para>
-/// - **Performance:** O(n). Uses <see cref="MemoryExtensions.IndexOfAny{T}(ReadOnlySpan{T}, SearchValues{T})"/>
-///   for tight ASCII scanning, then falls back to <see cref="char.IsWhiteSpace(char)"/> only when needed.
-///   For predominantly ASCII input this can be up to 3–4× faster than a naive char-by-char loop;
-///   for Unicode-heavy text the fallback path may be slightly slower.
+/// - **Performance:** O(n), whatever the whitespace and however long the tokens. The text is read in blocks of 64
+///   characters. Vector instructions turn each block into a bit map of where tokens start and end, and tokens
+///   are then read off the map without looking at the text again.
 /// </para>
 /// <para>
 /// - **ref struct:** Lives on the stack; cannot be boxed, captured, or used across await/yield boundaries.
@@ -36,18 +36,16 @@ namespace Performance.Enumerators;
 /// </example>
 public ref struct WhitespaceSplitEnumerator
 {
-    // Includes VT (0x0B) to match IsAsciiWs and avoid infinite loop on vertical tabs
-    private static readonly SearchValues<char> WsAscii = SearchValues.Create(" \t\r\n\f\v");
-
     private readonly ReadOnlySpan<char> _span;
-    private int _index;
+    private TokenScanner<char, UnicodeWhitespace> _scanner;
 
     /// <summary>Creates an enumerator over <paramref name="span"/> that yields non-whitespace tokens.</summary>
     public WhitespaceSplitEnumerator(ReadOnlySpan<char> span)
     {
+        // Clears everything at once. Clearing the scanner on its own takes several small writes, and the copy that
+        // foreach makes right afterwards would have to wait for them, longer than it takes to split a short text.
+        this = default;
         _span = span;
-        _index = 0;
-        Current = default;
     }
 
     /// <summary>The current token produced by the last successful <see cref="MoveNext"/>.</summary>
@@ -60,77 +58,61 @@ public ref struct WhitespaceSplitEnumerator
     /// <summary>
     /// Advances to the next token. Returns <c>true</c> and sets <see cref="Current"/> if a token exists; otherwise <c>false</c>.
     /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool MoveNext()
     {
-        var s = _span;
-        int i = _index;
+        if (!_scanner.MoveNext(_span, out var token)) return false;
 
-        // 1) Skip leading whitespace (ASCII fast path, Unicode-correct fallback)
-        while (i < s.Length)
-        {
-            char c = s[i];
-            if (c <= 0x7F)
-            {
-                if (!IsAsciiWs(c)) break;
-                i++;
-            }
-            else
-            {
-                if (!char.IsWhiteSpace(c)) break;
-                i++;
-            }
-        }
-        if (i >= s.Length) { _index = s.Length; return false; }
-
-        // 2) Find candidate token end via ASCII whitespace
-        var rem = s[i..];
-        int end = rem.IndexOfAny(WsAscii);
-
-        if (end >= 0)
-        {
-            // 2a) Check ONLY the prefix [i, i+end) for earlier Unicode WS.
-            //     If non-ASCII appears, test it with char.IsWhiteSpace; stop early if found.
-            int k = 0;
-            int limit = end;
-            while (k < limit)
-            {
-                char c = rem[k];
-                if (c > 0x7F)
-                {
-                    if (char.IsWhiteSpace(c))
-                    {
-                        end = k; // earlier Unicode WS -> cut here
-                        break;
-                    }
-                }
-                k++;
-            }
-        }
-        else
-        {
-            // 2b) No ASCII WS ahead; scan Unicode-correctly until first WS
-            int u = 0;
-            while (u < rem.Length && !char.IsWhiteSpace(rem[u])) u++;
-            end = u < rem.Length ? u : -1;
-        }
-
-        if (end < 0)
-        {
-            Current = rem;
-            _index = s.Length;
-            return true;
-        }
-
-        // Emit token
-        Current = rem[..end];
-        i += end;
-
-        _index = i;
+        Current = token;
         return true;
     }
 
-    // Small, branchless-ish helper for ASCII whitespace classification.
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsAsciiWs(char c) => c is ' ' or '\t' or '\r' or '\n' or '\f' or '\v';
+    private readonly struct UnicodeWhitespace : IWhitespace<char>
+    {
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static ulong Read(ReadOnlySpan<char> text, int start)
+        {
+            var block = Block.Read(text, start, new Reader());
+            return block.NonAscii == 0 ? block.Whitespace : AddUnicode(block.Whitespace, block.NonAscii, text[start..]);
+        }
+
+        /// <summary>Looks at the characters outside ASCII one by one, which the vectors only point out.</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static ulong AddUnicode(ulong whitespace, ulong nonAscii, ReadOnlySpan<char> block)
+        {
+            for (; nonAscii != 0; nonAscii &= nonAscii - 1)
+            {
+                int i = BitOperations.TrailingZeroCount(nonAscii);
+                if (char.IsWhiteSpace(block[i])) whitespace |= 1UL << i;
+            }
+            return whitespace;
+        }
+    }
+
+    private struct Reader : IBlockReader<char>
+    {
+        /// <summary>ASCII whitespace.</summary>
+        public ulong Whitespace;
+
+        /// <summary>Everything outside ASCII, whitespace or not.</summary>
+        public ulong NonAscii;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Read(char element, int position)
+        {
+            // All whitespace, as there is no need to put anything off here.
+            if (char.IsWhiteSpace(element)) Whitespace |= 1UL << position;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Read(ReadOnlySpan<char> elements, int position)
+        {
+            // Characters above 0xFF become 0xFF, so everything outside ASCII keeps its top bit.
+            var units = MemoryMarshal.Cast<char, ushort>(elements);
+            var characters = Vector128.NarrowWithSaturation(Vector128.Create(units), Vector128.Create(units[Vector128<ushort>.Count..]));
+
+            Whitespace |= Block.Place(AsciiWhitespace.Find(characters), position);
+            NonAscii |= Block.Place(characters, position);
+        }
+    }
 }

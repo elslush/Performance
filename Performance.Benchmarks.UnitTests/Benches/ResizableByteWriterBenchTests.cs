@@ -336,11 +336,11 @@ public class ResizableByteWriterBenchTests
     }
 
     /// <summary>
-    /// Tests that Old_WriteByteArray can be called multiple times and accumulates data correctly.
-    /// Verifies that multiple writes increase the writer's length appropriately.
+    /// Tests that every call of Old_WriteByteArray starts from an empty writer. BenchmarkDotNet calls it many
+    /// times in a row, so data that piled up would make it time a growing buffer instead of the write.
     /// </summary>
     [Fact]
-    public void Old_WriteByteArray_CalledMultipleTimes_AccumulatesData()
+    public void Old_WriteByteArray_CalledMultipleTimes_StartsEmptyEachTime()
     {
         // Arrange
         var bench = new ResizableByteWriterBench
@@ -359,7 +359,7 @@ public class ResizableByteWriterBenchTests
 
         // Assert
         Assert.Equal(expectedLength, lengthAfterFirstWrite);
-        Assert.Equal(expectedLength * 2, lengthAfterSecondWrite);
+        Assert.Equal(expectedLength, lengthAfterSecondWrite);
     }
 
     /// <summary>

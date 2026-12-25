@@ -38,10 +38,11 @@ public class ResizableByteWriterBench
         _newWriter = new();
     }
 
-    [IterationCleanup]
+    // Not an iteration cleanup: that would limit BenchmarkDotNet to one call per iteration, which is too
+    // short to time. Each benchmark resets what it uses instead.
+    [GlobalCleanup]
     public void Cleanup()
     {
-        // Reset writers so each iteration starts from a clean state.
         _oldWriter.Reset();
         _newWriter.Reset();
     }
@@ -52,12 +53,14 @@ public class ResizableByteWriterBench
     [Benchmark(Baseline = true, Description = "Old.Write(byte[])")]
     public void Old_WriteByteArray()
     {
+        _oldWriter.Reset();
         _oldWriter.Write(_source, 0, _source.Length);
     }
 
     [Benchmark(Description = "New.Write(byte[])")]
     public void New_WriteByteArray()
     {
+        _newWriter.Reset();
         _newWriter.Write(_source, 0, _source.Length);
     }
 
@@ -67,6 +70,7 @@ public class ResizableByteWriterBench
     [Benchmark(Description = "Old.WriteSpanAdvance")]
     public void Old_WriteSpanAdvance()
     {
+        _oldWriter.Reset();
         var span = _oldWriter.GetSpan(_source.Length);
         _source.CopyTo(span);
         _oldWriter.Advance(_source.Length);
@@ -75,6 +79,7 @@ public class ResizableByteWriterBench
     [Benchmark(Description = "New.WriteSpanAdvance")]
     public void New_WriteSpanAdvance()
     {
+        _newWriter.Reset();
         var span = _newWriter.GetSpan(_source.Length);
         _source.CopyTo(span);
         _newWriter.Advance(_source.Length);
@@ -86,6 +91,7 @@ public class ResizableByteWriterBench
     [Benchmark(Description = "Old.ResetReuse")]
     public void Old_ResetReuse()
     {
+        _oldWriter.Reset();
         _oldWriter.Write(_source, 0, _source.Length);
         _oldWriter.Reset();
         _oldWriter.Write(_source, 0, _source.Length);
@@ -94,6 +100,7 @@ public class ResizableByteWriterBench
     [Benchmark(Description = "New.ResetReuse")]
     public void New_ResetReuse()
     {
+        _newWriter.Reset();
         _newWriter.Write(_source, 0, _source.Length);
         _newWriter.Reset();
         _newWriter.Write(_source, 0, _source.Length);

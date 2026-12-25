@@ -13,6 +13,19 @@ namespace Performance.Tests;
 
 public sealed class ResizableSpanWriterTests
 {
+    [Fact]
+    public void Writer_Without_Capacity_Starts_With_Room_For_256()
+    {
+        var pool = new TrackingArrayPool<byte>();
+        using var writer = new ResizableSpanWriter<byte>(pool);
+        Assert.Equal(0, pool.RentedCount); // nothing until the first write
+
+        for (int i = 0; i < 256; i++) writer.Write(new byte[] { (byte)i });
+
+        Assert.Equal(1, pool.RentedCount);
+        Assert.Equal(256, writer.WrittenSpan.Length);
+    }
+
     // ---------- Interface assignability contract for the generic writer ----------
 
     /// <summary>
@@ -90,12 +103,63 @@ public sealed class ResizableSpanWriterTests
     // ---------- IBufferWriter flow ----------
 
     [Fact]
-    public void GetSpan_DefaultSizeHint_Is8_And_Advance()
+    public void ZeroSizeHint_OffersAllFreeSpace()
+    {
+        using var w = new ResizableSpanWriter<int>(new TrackingArrayPool<int>(), initialCapacity: 4096);
+        w.Write(new int[96]);
+
+        Assert.Equal(4000, w.GetSpan().Length);
+        Assert.Equal(4000, w.GetMemory(sizeHint: 0).Length);
+
+        w.Advance(4000); // the whole reservation can be used
+        Assert.Equal(4096, w.WrittenSpan.Length);
+
+        Assert.True(w.GetSpan().Length >= 8); // full, so it grows
+    }
+
+    [Fact]
+    public void Write_OwnWrittenSpan_WhileGrowing_KeepsTheData()
+    {
+        // The writer clears arrays of references when it returns them, so reading one afterwards gives nulls.
+        using var w = new ResizableSpanWriter<string>(new TrackingArrayPool<string>(), initialCapacity: 2);
+        w.Write(["a", "b"]);
+
+        w.Write(w.WrittenSpan);
+
+        Assert.Equal(["a", "b", "a", "b"], w.WrittenSpan.ToArray());
+    }
+
+    [Fact]
+    public void GetSpan_BeyondHalfTheLimit_RequestsTheLongestArray()
+    {
+        var pool = new RefusingArrayPool<byte>();
+        using var w = new ResizableSpanWriter<byte>(pool);
+
+        Assert.Throws<InsufficientMemoryException>(() => w.GetSpan((1 << 30) + 1));
+
+        Assert.Equal(Array.MaxLength, pool.RequestedLength);
+    }
+
+    /// <summary>Records what is asked for without allocating it.</summary>
+    private sealed class RefusingArrayPool<T> : ArrayPool<T>
+    {
+        public int RequestedLength { get; private set; }
+
+        public override T[] Rent(int minimumLength)
+        {
+            RequestedLength = minimumLength;
+            throw new InsufficientMemoryException();
+        }
+
+        public override void Return(T[] array, bool clearArray = false) { }
+    }
+
+    [Fact]
+    public void GetSpan_SizeHint8_And_Advance()
     {
         var w = new ResizableSpanWriter<byte>(initialCapacity: 0);
 
-        // Request with sizeHint=0 -> should allocate/grow for 8
-        var span = w.GetSpan(); // default sizeHint of 8 in the implementation
+        var span = w.GetSpan(8);
         Assert.Equal(8, span.Length);
 
         // Fill and advance
