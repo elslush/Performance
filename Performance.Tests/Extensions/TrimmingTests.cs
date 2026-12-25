@@ -1,6 +1,7 @@
 ﻿using System;
 
 using Performance.Extensions;
+using Performance.Tests;
 using Xunit;
 
 namespace Performance.Extensions.UnitTests;
@@ -1097,68 +1098,30 @@ public partial class TrimmingTests
     }
 
     [Fact]
-    public void AllOverloads_AllocateZeroBytesAcrossTenThousandRetainedIterations()
+    public void AllOverloads_AllocateNothing()
     {
         byte[] bytes = new byte[] { 0x20, 0x09, 0x41, 0x42, 0x43, 0x0A, 0x0D };
         Memory<byte> memory = bytes;
-        ReadOnlySpan<byte> span = bytes;
 
-        // Exercise every overload enough to promote and install tiered code before sampling.
-        // The second phase runs after the background compiler has had a settling point, so
-        // runtime/JIT initialization cannot be charged to the first measured overload.
-        const int warmupIterations = 20_000;
-        int warmupChecksum = 0;
-        for (int phase = 0; phase < 2; phase++)
-        {
-            for (int i = 0; i < warmupIterations; i++)
-            {
-                warmupChecksum += memory.Trim().Length;
-                warmupChecksum += memory.TrimStart().Length;
-                warmupChecksum += memory.TrimEnd().Length;
-                warmupChecksum += span.Trim().Length;
-                warmupChecksum += span.TrimStart().Length;
-                warmupChecksum += span.TrimEnd().Length;
-            }
+        AssertAllocatesNothing(() => memory.Trim().Length, 3);
+        AssertAllocatesNothing(() => memory.TrimStart().Length, 5);
+        AssertAllocatesNothing(() => memory.TrimEnd().Length, 5);
+        AssertAllocatesNothing(() => ((ReadOnlySpan<byte>)bytes).Trim().Length, 3);
+        AssertAllocatesNothing(() => ((ReadOnlySpan<byte>)bytes).TrimStart().Length, 5);
+        AssertAllocatesNothing(() => ((ReadOnlySpan<byte>)bytes).TrimEnd().Length, 5);
+    }
 
-            Thread.Sleep(100);
-        }
-
-        int checksum = memory.Trim().Length + memory.TrimStart().Length + memory.TrimEnd().Length
-            + span.Trim().Length + span.TrimStart().Length + span.TrimEnd().Length;
-
+    private static void AssertAllocatesNothing(Func<int> trimmedLength, int expectedLength)
+    {
         const int iterations = 10_000;
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < iterations; i++) checksum += memory.Trim().Length;
-        long trimMemoryAllocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        int total = 0;
+        AllocationAssert.AllocatesNothing(() =>
+        {
+            total = 0;
+            for (int i = 0; i < iterations; i++) total += trimmedLength();
+        });
 
-        before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < iterations; i++) checksum += memory.TrimStart().Length;
-        long trimStartMemoryAllocated = GC.GetAllocatedBytesForCurrentThread() - before;
-
-        before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < iterations; i++) checksum += memory.TrimEnd().Length;
-        long trimEndMemoryAllocated = GC.GetAllocatedBytesForCurrentThread() - before;
-
-        before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < iterations; i++) checksum += span.Trim().Length;
-        long trimSpanAllocated = GC.GetAllocatedBytesForCurrentThread() - before;
-
-        before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < iterations; i++) checksum += span.TrimStart().Length;
-        long trimStartSpanAllocated = GC.GetAllocatedBytesForCurrentThread() - before;
-
-        before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < iterations; i++) checksum += span.TrimEnd().Length;
-        long trimEndSpanAllocated = GC.GetAllocatedBytesForCurrentThread() - before;
-
-        Assert.Equal(1_040_000, warmupChecksum);
-        Assert.Equal(260_026, checksum);
-        Assert.Equal(0L, trimMemoryAllocated);
-        Assert.Equal(0L, trimStartMemoryAllocated);
-        Assert.Equal(0L, trimEndMemoryAllocated);
-        Assert.Equal(0L, trimSpanAllocated);
-        Assert.Equal(0L, trimStartSpanAllocated);
-        Assert.Equal(0L, trimEndSpanAllocated);
+        Assert.Equal(expectedLength * iterations, total);
     }
 
     private static void AssertAllDirections(

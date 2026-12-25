@@ -176,7 +176,8 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBenchTests
         var bench = new ReusableLinkedArrayBufferWriterShortStreamingBench
         {
             TotalBytes = totalBytes,
-            ChunkSize = chunkSize
+            ChunkSize = chunkSize,
+            VerifyContent = true
         };
         bench.GlobalSetup();
         return bench;
