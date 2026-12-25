@@ -32,6 +32,18 @@ public class TrimmingBench
         return Trimming.Trim(_buffer.AsMemory()).Length;
     }
 
+    [Benchmark(Description = "New.Trim(span)")]
+    public int New_TrimSpan()
+    {
+        return Trimming.Trim(new ReadOnlySpan<byte>(_buffer)).Length;
+    }
+
+    [Benchmark(Description = "New.TrimStart(memory)")]
+    public int New_TrimStartMemory()
+    {
+        return Trimming.TrimStart(_buffer.AsMemory()).Length;
+    }
+
     [Benchmark(Description = "Old.TrimStart(span)")]
     public int Old_TrimStartSpan()
     {
@@ -41,7 +53,19 @@ public class TrimmingBench
     [Benchmark(Description = "New.TrimStart(span)")]
     public int New_TrimStartSpan()
     {
-        return Trimming.TrimStart(_buffer.AsSpan()).Length;
+        return Trimming.TrimStart(new ReadOnlySpan<byte>(_buffer)).Length;
+    }
+
+    [Benchmark(Description = "New.TrimEnd(memory)")]
+    public int New_TrimEndMemory()
+    {
+        return Trimming.TrimEnd(_buffer.AsMemory()).Length;
+    }
+
+    [Benchmark(Description = "New.TrimEnd(span)")]
+    public int New_TrimEndSpan()
+    {
+        return Trimming.TrimEnd(new ReadOnlySpan<byte>(_buffer)).Length;
     }
 
     private byte[] BuildBuffer()

@@ -36,27 +36,31 @@ public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBench
     }
 
     [Benchmark(Baseline = true, Description = "Resizable.Write(chunked)")]
-    public void Resizable_WriteChunked()
+    public int Resizable_WriteChunked()
     {
         for (int offset = 0; offset < _source.Length; offset += ChunkSize)
         {
             int count = Math.Min(ChunkSize, _source.Length - offset);
             _resizableWriter.Write(_source.AsSpan(offset, count));
         }
+
+        return _resizableWriter.WrittenSpan.Length;
     }
 
     [Benchmark(Description = "Linked.Write(chunked)")]
-    public void Linked_WriteChunked()
+    public int Linked_WriteChunked()
     {
         for (int offset = 0; offset < _source.Length; offset += ChunkSize)
         {
             int count = Math.Min(ChunkSize, _source.Length - offset);
             _linkedWriter.Write(_source.AsSpan(offset, count));
         }
+
+        return _linkedWriter.TotalWritten;
     }
 
     [Benchmark(Description = "Resizable.GetSpan+Advance(chunked)")]
-    public void Resizable_WriteSpanAdvanceChunked()
+    public int Resizable_WriteSpanAdvanceChunked()
     {
         for (int offset = 0; offset < _source.Length; offset += ChunkSize)
         {
@@ -65,10 +69,12 @@ public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBench
             _source.AsSpan(offset, count).CopyTo(span);
             _resizableWriter.Advance(count);
         }
+
+        return _resizableWriter.WrittenSpan.Length;
     }
 
     [Benchmark(Description = "Linked.GetSpan+Advance(chunked)")]
-    public void Linked_WriteSpanAdvanceChunked()
+    public int Linked_WriteSpanAdvanceChunked()
     {
         for (int offset = 0; offset < _source.Length; offset += ChunkSize)
         {
@@ -77,31 +83,49 @@ public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBench
             _source.AsSpan(offset, count).CopyTo(span);
             _linkedWriter.Advance(count);
         }
+
+        return _linkedWriter.TotalWritten;
     }
 
     [Benchmark(Description = "LinkedPool.Rent+Write+Return")]
-    public void LinkedPool_RentWriteReturn()
+    public int LinkedPool_RentWriteReturn()
     {
         var writer = ReusableLinkedArrayBufferWriterPool.Rent();
-        for (int offset = 0; offset < _source.Length; offset += ChunkSize)
+        try
         {
-            int count = Math.Min(ChunkSize, _source.Length - offset);
-            writer.Write(_source.AsSpan(offset, count));
+            for (int offset = 0; offset < _source.Length; offset += ChunkSize)
+            {
+                int count = Math.Min(ChunkSize, _source.Length - offset);
+                writer.Write(_source.AsSpan(offset, count));
+            }
+
+            return writer.TotalWritten;
         }
-        ReusableLinkedArrayBufferWriterPool.Return(writer);
+        finally
+        {
+            ReusableLinkedArrayBufferWriterPool.Return(writer);
+        }
     }
 
     [Benchmark(Description = "LinkedPool.Rent+Span+Return")]
-    public void LinkedPool_RentSpanAdvanceReturn()
+    public int LinkedPool_RentSpanAdvanceReturn()
     {
         var writer = ReusableLinkedArrayBufferWriterPool.Rent();
-        for (int offset = 0; offset < _source.Length; offset += ChunkSize)
+        try
         {
-            int count = Math.Min(ChunkSize, _source.Length - offset);
-            var span = writer.GetSpan(count);
-            _source.AsSpan(offset, count).CopyTo(span);
-            writer.Advance(count);
+            for (int offset = 0; offset < _source.Length; offset += ChunkSize)
+            {
+                int count = Math.Min(ChunkSize, _source.Length - offset);
+                var span = writer.GetSpan(count);
+                _source.AsSpan(offset, count).CopyTo(span);
+                writer.Advance(count);
+            }
+
+            return writer.TotalWritten;
         }
-        ReusableLinkedArrayBufferWriterPool.Return(writer);
+        finally
+        {
+            ReusableLinkedArrayBufferWriterPool.Return(writer);
+        }
     }
 }

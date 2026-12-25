@@ -13,6 +13,45 @@ namespace Performance.Tests;
 public sealed class WhitespaceSplitEnumeratorTests
 {
     [Fact]
+    public void Foreach_Coalesces_All_Supported_Whitespace_And_Returns_SourceBacked_Tokens()
+    {
+        char[] source = " \t\r\n\f\v\u00A0\u2003alpha \t\r\n\f\v\u00A0\u2003beta\u2003 \u00A0gamma\v\f\n\r\t ".ToCharArray();
+        string[] expected = ["Alpha", "beta", "gamma"];
+        int tokenIndex = 0;
+
+        foreach (ReadOnlySpan<char> token in new WhitespaceSplitEnumerator(source))
+        {
+            if (tokenIndex == 0)
+            {
+                source[8] = 'A';
+                Assert.Equal('A', token[0]);
+            }
+
+            Assert.True(token.SequenceEqual(expected[tokenIndex]));
+            tokenIndex++;
+        }
+
+        Assert.Equal(expected.Length, tokenIndex);
+    }
+
+    [Fact]
+    public void Foreach_HotPath_Allocates_Zero_Managed_Bytes()
+    {
+        const string input = " \talpha\r\n\f\vbeta\u00A0\u2003gamma\u3000delta ";
+        const int iterations = 10_000;
+
+        // Match the span-split allocation test: warm both optimized helpers before measuring,
+        // so tiered compilation/OSR cannot add runtime allocations inside the hot-path window.
+        for (int warmup = 0; warmup < 3; warmup++)
+            MeasureAllocationDelta(input, 2_000, out _);
+
+        long allocatedBytes = MeasureAllocationDelta(input, iterations, out long checksum);
+
+        Assert.Equal(19L * iterations, checksum);
+        Assert.Equal(0, allocatedBytes);
+    }
+
+    [Fact]
     public void Empty_And_WhitespaceOnly_Produce_No_Tokens()
     {
         Assert.Empty(Tokens(""));
@@ -123,6 +162,29 @@ public sealed class WhitespaceSplitEnumeratorTests
         foreach (var tok in new WhitespaceSplitEnumerator(s.AsSpan()))
             list.Add(tok.ToString());
         return list;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.NoInlining)]
+    private static long MeasureAllocationDelta(string input, int iterations, out long checksum)
+    {
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        checksum = ConsumeWithoutMaterializingTokens(input, iterations);
+        return GC.GetAllocatedBytesForCurrentThread() - before;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.NoInlining)]
+    private static long ConsumeWithoutMaterializingTokens(string input, int iterations)
+    {
+        long checksum = 0;
+        for (int iteration = 0; iteration < iterations; iteration++)
+        {
+            foreach (ReadOnlySpan<char> token in new WhitespaceSplitEnumerator(input))
+            {
+                checksum += token.Length;
+            }
+        }
+
+        return checksum;
     }
 
     /// <summary>
@@ -633,4 +695,3 @@ public sealed class WhitespaceSplitEnumeratorTests
         Assert.All(result, t => Assert.Equal("x", t));
     }
 }
-

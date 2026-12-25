@@ -126,6 +126,13 @@ public sealed class ReusableLinkedArrayBufferWriter : IBufferWriter<byte>
         {
             buffers.Add(current);
         }
+        else if (!current.IsNull)
+        {
+            // A second reservation can supersede an uncommitted reservation. Return
+            // that segment before replacing it so abandoned reservations do not leak
+            // pooled arrays.
+            current.Clear();
+        }
         current = next;
         available = next.FreeCount;
         span = next.FreeBuffer;
@@ -159,7 +166,10 @@ public sealed class ReusableLinkedArrayBufferWriter : IBufferWriter<byte>
         available = 0;
         while (!source.IsEmpty)
         {
-            var destination = GetSpan(source.Length);
+            // Grow through the normal segment sizes rather than reserving one array as
+            // large as the complete source. This keeps large writes enumerable and
+            // streamable without first requiring a payload-sized pooled array.
+            var destination = GetSpan();
             var copyLength = Math.Min(destination.Length, source.Length);
             source[..copyLength].CopyTo(destination);
             Advance(copyLength);
@@ -340,27 +350,33 @@ public sealed class ReusableLinkedArrayBufferWriter : IBufferWriter<byte>
             return;
         }
 
-        if (UseFirstBuffer)
+        try
         {
-            await stream.WriteAsync(firstBuffer.AsMemory(0, firstBufferWritten), cancellationToken).ConfigureAwait(false);
-        }
-
-        if (buffers.Count > 0)
-        {
-            foreach (var item in buffers)
+            if (UseFirstBuffer)
             {
-                await stream.WriteAsync(item.WrittenMemory, cancellationToken).ConfigureAwait(false);
-                item.Clear(); // reset
+                await stream.WriteAsync(firstBuffer.AsMemory(0, firstBufferWritten), cancellationToken).ConfigureAwait(false);
+            }
+
+            if (buffers.Count > 0)
+            {
+                foreach (var item in buffers)
+                {
+                    await stream.WriteAsync(item.WrittenMemory, cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            if (!current.IsNull)
+            {
+                await stream.WriteAsync(current.WrittenMemory, cancellationToken).ConfigureAwait(false);
             }
         }
-
-        if (!current.IsNull)
+        finally
         {
-            await stream.WriteAsync(current.WrittenMemory, cancellationToken).ConfigureAwait(false);
-            current.Clear();
+            // Always return every pooled segment, including when a later asynchronous
+            // write faults or is cancelled. Reset does not catch the stream exception,
+            // so the original failure continues to the caller.
+            Reset();
         }
-
-        ResetCore();
     }
 
     public Enumerator GetEnumerator()

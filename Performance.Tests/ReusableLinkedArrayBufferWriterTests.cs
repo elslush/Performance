@@ -1,7 +1,10 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 
 using Performance.Buffers;
@@ -738,6 +741,419 @@ public sealed class ReusableLinkedArrayBufferWriterTests
         writer.Write(new byte[] { 10, 20, 30 });
 
         Assert.Equal(writer.WrittenSpan.ToArray(), writer.WrittenMemory.ToArray());
+    }
+
+    // -------- Whole-writer behaviour --------
+
+    [Fact]
+    public void ReservationsWriteSurfacesAndReset_AreOrderedValidatedAndReusable()
+    {
+        var writer = new ReusableLinkedArrayBufferWriter(useFirstBuffer: false, pinned: false);
+
+        var first = writer.GetSpan();
+        Assert.True(first.Length >= 262_144);
+        first[0] = 1;
+        first[1] = 2;
+        writer.Advance(2);
+
+        var memory = writer.GetMemory(2);
+        memory.Span[0] = 3;
+        memory.Span[1] = 4;
+        writer.Advance(2);
+        writer.WriteByte(5);
+        writer.Write(new byte[] { 6, 7 });
+        writer.Write(new byte[] { 8, 9 }.AsSpan());
+        writer.Write(new byte[] { 10, 11 }.AsMemory());
+
+        Assert.Equal(11, writer.TotalWritten);
+        Assert.Equal(writer.TotalWritten, writer.WrittenCount);
+        Assert.Equal(Enumerable.Range(1, 11).Select(x => (byte)x), writer.ToArray());
+        Assert.Throws<InvalidOperationException>(() => writer.Advance(1));
+
+        writer.Reset();
+        AssertWriterIsEmptyAndReusable(writer);
+
+        var largeReservation = writer.GetMemory(600_000);
+        Assert.True(largeReservation.Length >= 600_000);
+        Assert.Throws<InvalidOperationException>(() => writer.Advance(largeReservation.Length + 1));
+        writer.Reset();
+        Assert.Throws<InvalidOperationException>(() => writer.Advance(1));
+    }
+
+    [Fact]
+    public async Task PoolConcurrentRentReturn_HasNoDuplicateActiveOrDirtyWriters()
+    {
+        const int workerCount = 16;
+        const int cyclesPerWorker = 100;
+        var ambientWriters = DrainPoolInFifoOrder();
+        var active = new ConcurrentDictionary<ReusableLinkedArrayBufferWriter, byte>(ReferenceEqualityComparer.Instance);
+        var observed = new ConcurrentDictionary<ReusableLinkedArrayBufferWriter, byte>(ReferenceEqualityComparer.Instance);
+        var duplicateActive = 0;
+        var dirtyRents = 0;
+        var staleReservations = 0;
+        var synchronizationFailures = 0;
+        var completedCycles = 0;
+        var peakActive = 0;
+
+        try
+        {
+            // Seed a known FIFO state so the test proves that isolation preserves both
+            // pre-existing identities and their order, rather than merely assuming empty state.
+            var seedFirst = new ReusableLinkedArrayBufferWriter(useFirstBuffer: false, pinned: false);
+            var seedSecond = new ReusableLinkedArrayBufferWriter(useFirstBuffer: false, pinned: false);
+            ReusableLinkedArrayBufferWriterPool.Return(seedFirst);
+            ReusableLinkedArrayBufferWriterPool.Return(seedSecond);
+            var preservedSeededState = DrainPoolInFifoOrder();
+            Assert.Collection(
+                preservedSeededState,
+                writer => Assert.Same(seedFirst, writer),
+                writer => Assert.Same(seedSecond, writer));
+
+            List<ReusableLinkedArrayBufferWriter> generatedWriters;
+            try
+            {
+                using var initialRentalBarrier = new Barrier(workerCount);
+                var workers = Enumerable.Range(0, workerCount).Select(workerIndex =>
+                    Task.Factory.StartNew(() =>
+                    {
+                        ReusableLinkedArrayBufferWriter? writer = null;
+                        try
+                        {
+                            for (var cycle = 0; cycle < cyclesPerWorker; cycle++)
+                            {
+                                writer = ReusableLinkedArrayBufferWriterPool.Rent();
+                                if (!active.TryAdd(writer, 0))
+                                {
+                                    Interlocked.Increment(ref duplicateActive);
+                                }
+                                observed.TryAdd(writer, 0);
+
+                                var activeCount = active.Count;
+                                var priorPeak = Volatile.Read(ref peakActive);
+                                while (activeCount > priorPeak)
+                                {
+                                    var observedPeak = Interlocked.CompareExchange(ref peakActive, activeCount, priorPeak);
+                                    if (observedPeak == priorPeak)
+                                    {
+                                        break;
+                                    }
+                                    priorPeak = observedPeak;
+                                }
+
+                                // Every worker must hold its first rental until all sixteen have one.
+                                // LongRunning gives the barrier dedicated threads, avoiding thread-pool starvation.
+                                if (cycle == 0 && !initialRentalBarrier.SignalAndWait(TimeSpan.FromSeconds(30)))
+                                {
+                                    Interlocked.Increment(ref synchronizationFailures);
+                                }
+
+                                var enumerator = writer.GetEnumerator();
+                                if (writer.TotalWritten != 0 || writer.WrittenCount != 0 || enumerator.MoveNext())
+                                {
+                                    Interlocked.Increment(ref dirtyRents);
+                                }
+
+                                try
+                                {
+                                    writer.Advance(1);
+                                    Interlocked.Increment(ref staleReservations);
+                                }
+                                catch (InvalidOperationException)
+                                {
+                                }
+
+                                writer.WriteByte((byte)workerIndex);
+                                _ = writer.GetSpan(32);
+                                Interlocked.Increment(ref completedCycles);
+
+                                active.TryRemove(writer, out _);
+                                ReusableLinkedArrayBufferWriterPool.Return(writer);
+                                writer = null;
+                            }
+                        }
+                        finally
+                        {
+                            if (writer is not null)
+                            {
+                                active.TryRemove(writer, out _);
+                                ReusableLinkedArrayBufferWriterPool.Return(writer);
+                            }
+                        }
+                    }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+
+                await Task.WhenAll(workers);
+
+                Assert.Equal(0, synchronizationFailures);
+                Assert.Equal(workerCount, peakActive);
+                Assert.Equal(0, duplicateActive);
+                Assert.Equal(0, dirtyRents);
+                Assert.Equal(0, staleReservations);
+                Assert.Equal(workerCount * cyclesPerWorker, completedCycles);
+                Assert.Empty(active);
+                Assert.True(observed.Count >= workerCount);
+            }
+            finally
+            {
+                // Task.WhenAll only completes after each worker's finally has returned its
+                // last owned writer, so draining here cannot steal an actively owned writer.
+                generatedWriters = DrainPoolInFifoOrder();
+                RestorePoolInFifoOrder(preservedSeededState);
+            }
+
+            Assert.Equal(workerCount, generatedWriters.Count);
+            Assert.All(generatedWriters, writer => Assert.True(observed.ContainsKey(writer)));
+
+            var restoredFirst = ReusableLinkedArrayBufferWriterPool.Rent();
+            var restoredSecond = ReusableLinkedArrayBufferWriterPool.Rent();
+            Assert.Same(seedFirst, restoredFirst);
+            Assert.Same(seedSecond, restoredSecond);
+            AssertWriterIsClean(restoredFirst);
+            AssertWriterIsClean(restoredSecond);
+        }
+        finally
+        {
+            // Remove every test-owned entry, then restore the exact pre-test FIFO.
+            _ = DrainPoolInFifoOrder();
+            RestorePoolInFifoOrder(ambientWriters);
+        }
+    }
+
+    [Fact]
+    public void ToArrayAndReset_CoversEmptySingleFirstBufferSpillAndMultiSegmentCases()
+    {
+        var cases = new[]
+        {
+            (Writer: new ReusableLinkedArrayBufferWriter(useFirstBuffer: false, pinned: false), Data: Array.Empty<byte>(), ReserveOnly: true),
+            (Writer: new ReusableLinkedArrayBufferWriter(useFirstBuffer: false, pinned: false), Data: CreateSequence(3, 31), ReserveOnly: false),
+            (Writer: new ReusableLinkedArrayBufferWriter(useFirstBuffer: true, pinned: false), Data: CreateSequence(7, 262_145), ReserveOnly: false),
+            (Writer: new ReusableLinkedArrayBufferWriter(useFirstBuffer: false, pinned: false), Data: CreateSequence(11, 1_000_000), ReserveOnly: false)
+        };
+
+        foreach (var (writer, data, reserveOnly) in cases)
+        {
+            if (reserveOnly)
+            {
+                _ = writer.GetSpan(17);
+            }
+            else
+            {
+                writer.Write(data);
+            }
+
+            var segmentCountBefore = CountSegments(writer);
+            Assert.Equal(data, writer.ToArray());
+            Assert.Equal(data.Length, writer.TotalWritten);
+            Assert.Equal(segmentCountBefore, CountSegments(writer));
+
+            Assert.Equal(data, writer.ToArrayAndReset());
+            AssertWriterIsEmptyAndReusable(writer);
+        }
+    }
+
+    [Fact]
+    public async Task MillionByteStreaming_WritesMultipleOrderedCallsWithoutPreconcatenation()
+    {
+        var writer = new ReusableLinkedArrayBufferWriter(useFirstBuffer: false, pinned: false);
+        var expected = CreateSequence(19, 1_000_000);
+        writer.Write(expected);
+        var segmentCount = CountSegments(writer);
+        await using var stream = new SegmentRecordingStream();
+
+        await writer.WriteToAndResetAsync(stream, TestContext.Current.CancellationToken);
+
+        Assert.True(segmentCount > 1);
+        Assert.Equal(segmentCount, stream.WriteCalls);
+        Assert.True(stream.WriteCalls > 1);
+        Assert.All(stream.Writes, segment => Assert.InRange(segment.Length, 1, expected.Length - 1));
+        Assert.Equal(expected.Length, stream.BytesWritten);
+        AssertRecordedBytes(expected, stream.Writes);
+        AssertWriterIsEmptyAndReusable(writer);
+    }
+
+    [Fact]
+    public async Task LaterSegmentFailure_PropagatesOriginalAndAlwaysReleasesState()
+    {
+        var writer = CreateMillionByteWriter(out _);
+        var expectedFailure = new IOException("sentinel later-segment failure");
+        await using var stream = new SegmentRecordingStream(failOnCall: 2, exception: expectedFailure);
+
+        var actualFailure = await Assert.ThrowsAsync<IOException>(
+            async () => await writer.WriteToAndResetAsync(stream, TestContext.Current.CancellationToken));
+
+        Assert.Same(expectedFailure, actualFailure);
+        Assert.Equal(2, stream.WriteCalls);
+        Assert.Single(stream.Writes);
+        AssertWriterIsEmptyAndReusable(writer);
+    }
+
+    [Fact]
+    public async Task LaterSegmentCancellation_PropagatesTokenAndAlwaysReleasesState()
+    {
+        var writer = CreateMillionByteWriter(out _);
+        using var source = new CancellationTokenSource();
+        await using var stream = new SegmentRecordingStream(failOnCall: 2, cancellationSource: source);
+
+        var cancellation = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            async () => await writer.WriteToAndResetAsync(stream, source.Token));
+
+        Assert.True(source.IsCancellationRequested);
+        Assert.Equal(source.Token, cancellation.CancellationToken);
+        Assert.Equal(2, stream.WriteCalls);
+        Assert.Single(stream.Writes);
+        AssertWriterIsEmptyAndReusable(writer);
+    }
+
+    [Fact]
+    public void DirectForeach_YieldsEveryNonemptySegmentOnceInExactOrderWithoutReset()
+    {
+        var writer = CreateMillionByteWriter(out var expected);
+        var offset = 0;
+        var segmentCount = 0;
+        var checksum = 0L;
+
+        foreach (var segment in writer)
+        {
+            Assert.False(segment.IsEmpty);
+            Assert.True(segment.Span.SequenceEqual(expected.AsSpan(offset, segment.Length)));
+            foreach (var value in segment.Span)
+            {
+                checksum += value;
+            }
+            offset += segment.Length;
+            segmentCount++;
+        }
+
+        Assert.True(segmentCount > 1);
+        Assert.Equal(expected.Length, offset);
+        Assert.Equal(expected.Sum(value => (long)value), checksum);
+        Assert.Equal(expected.Length, writer.TotalWritten);
+        Assert.Equal(segmentCount, CountSegments(writer));
+    }
+
+    private static ReusableLinkedArrayBufferWriter CreateMillionByteWriter(out byte[] expected)
+    {
+        expected = CreateSequence(23, 1_000_000);
+        var writer = new ReusableLinkedArrayBufferWriter(useFirstBuffer: false, pinned: false);
+        writer.Write(expected);
+        Assert.True(CountSegments(writer) > 1);
+        return writer;
+    }
+
+    private static int CountSegments(ReusableLinkedArrayBufferWriter writer)
+    {
+        var count = 0;
+        foreach (var segment in writer)
+        {
+            Assert.False(segment.IsEmpty);
+            count++;
+        }
+        return count;
+    }
+
+    private static List<ReusableLinkedArrayBufferWriter> DrainPoolInFifoOrder()
+    {
+        var sentinel = new ReusableLinkedArrayBufferWriter(useFirstBuffer: false, pinned: false);
+        ReusableLinkedArrayBufferWriterPool.Return(sentinel);
+        var writers = new List<ReusableLinkedArrayBufferWriter>();
+        while (true)
+        {
+            var writer = ReusableLinkedArrayBufferWriterPool.Rent();
+            if (ReferenceEquals(writer, sentinel))
+            {
+                return writers;
+            }
+            writers.Add(writer);
+        }
+    }
+
+    private static void RestorePoolInFifoOrder(IEnumerable<ReusableLinkedArrayBufferWriter> writers)
+    {
+        foreach (var writer in writers)
+        {
+            ReusableLinkedArrayBufferWriterPool.Return(writer);
+        }
+    }
+
+    private static void AssertWriterIsClean(ReusableLinkedArrayBufferWriter writer)
+    {
+        Assert.Equal(0, writer.TotalWritten);
+        Assert.Equal(0, writer.WrittenCount);
+        var enumerator = writer.GetEnumerator();
+        Assert.False(enumerator.MoveNext());
+        Assert.Throws<InvalidOperationException>(() => writer.Advance(1));
+    }
+
+    private static void AssertWriterIsEmptyAndReusable(ReusableLinkedArrayBufferWriter writer)
+    {
+        AssertWriterIsClean(writer);
+
+        writer.Write(new byte[] { 41, 42, 43 });
+        Assert.Equal(new byte[] { 41, 42, 43 }, writer.ToArrayAndReset());
+    }
+
+    private static void AssertRecordedBytes(byte[] expected, IReadOnlyList<byte[]> writes)
+    {
+        var offset = 0;
+        foreach (var write in writes)
+        {
+            Assert.True(write.AsSpan().SequenceEqual(expected.AsSpan(offset, write.Length)));
+            offset += write.Length;
+        }
+        Assert.Equal(expected.Length, offset);
+    }
+
+    private sealed class SegmentRecordingStream : Stream
+    {
+        private readonly int? failOnCall;
+        private readonly Exception? exception;
+        private readonly CancellationTokenSource? cancellationSource;
+
+        public SegmentRecordingStream(
+            int? failOnCall = null,
+            Exception? exception = null,
+            CancellationTokenSource? cancellationSource = null)
+        {
+            this.failOnCall = failOnCall;
+            this.exception = exception;
+            this.cancellationSource = cancellationSource;
+        }
+
+        public List<byte[]> Writes { get; } = new();
+        public int WriteCalls { get; private set; }
+        public int BytesWritten => Writes.Sum(write => write.Length);
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            WriteCalls++;
+            if (WriteCalls == failOnCall)
+            {
+                if (cancellationSource is not null)
+                {
+                    cancellationSource.Cancel();
+                    return ValueTask.FromCanceled(cancellationSource.Token);
+                }
+
+                return ValueTask.FromException(exception!);
+            }
+
+            Writes.Add(buffer.ToArray());
+            return ValueTask.CompletedTask;
+        }
+
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }
 

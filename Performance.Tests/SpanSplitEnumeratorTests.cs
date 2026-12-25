@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 using Performance.Enumerators;
@@ -9,6 +10,8 @@ namespace Performance.Tests;
 
 public sealed class SpanSplitEnumeratorTests
 {
+    private static int _allocationChecksumSink;
+
     // ---------- char tests ----------
 
     [Fact]
@@ -114,6 +117,122 @@ public sealed class SpanSplitEnumeratorTests
             new[] { 1, 2, 3 },
             Array.Empty<int>(),
         }, segs);
+    }
+
+    // ---------- focused foreach contract and allocation gates ----------
+
+    [Fact]
+    public void Foreach_Char_PreservesDocumentedEmptySegmentSemantics()
+    {
+        EqualSeq(new[] { "" }, SplitChars(string.Empty, ','));
+        EqualSeq(new[] { "alpha" }, SplitChars("alpha", ','));
+        EqualSeq(new[] { "alpha", "", "beta" }, SplitChars("alpha,,beta", ','));
+        EqualSeq(new[] { "alpha", "" }, SplitChars("alpha,", ','));
+    }
+
+    [Fact]
+    public void Foreach_Byte_PreservesDocumentedEmptySegmentSemantics()
+    {
+        EqualSeq(new[] { Array.Empty<byte>() }, SplitBytes(Array.Empty<byte>(), 0));
+        EqualSeq(new[] { new byte[] { 1, 2 } }, SplitBytes(new byte[] { 1, 2 }, 0));
+        EqualSeq(
+            new[] { new byte[] { 1 }, Array.Empty<byte>(), new byte[] { 2 } },
+            SplitBytes(new byte[] { 1, 0, 0, 2 }, 0));
+        EqualSeq(
+            new[] { new byte[] { 1 }, Array.Empty<byte>() },
+            SplitBytes(new byte[] { 1, 0 }, 0));
+    }
+
+    [Fact]
+    public void Foreach_Int_PreservesDocumentedEmptySegmentSemantics()
+    {
+        EqualSeq(new[] { Array.Empty<int>() }, SplitInts(Array.Empty<int>(), -1));
+        EqualSeq(new[] { new[] { 1, 2 } }, SplitInts(new[] { 1, 2 }, -1));
+        EqualSeq(
+            new[] { new[] { 1 }, Array.Empty<int>(), new[] { 2 } },
+            SplitInts(new[] { 1, -1, -1, 2 }, -1));
+        EqualSeq(
+            new[] { new[] { 1 }, Array.Empty<int>() },
+            SplitInts(new[] { 1, -1 }, -1));
+    }
+
+    [Fact]
+    public void Foreach_CurrentAliasesOriginalArrayStorage()
+    {
+        var source = new byte[] { 10, 20, 0, 30 };
+        var visitedFirstSegment = false;
+
+        foreach (var segment in new SpanSplitEnumerator<byte>(source, 0))
+        {
+            if (visitedFirstSegment)
+                continue;
+
+            source[0] = 99;
+            Assert.Equal((byte)99, segment[0]);
+            visitedFirstSegment = true;
+        }
+
+        Assert.True(visitedFirstSegment);
+    }
+
+    [Fact]
+    public void Foreach_AfterWarmup_AllocatesZeroManagedBytes()
+    {
+        const string chars = "alpha,,beta,gamma,";
+        var bytes = new byte[] { 1, 2, 0, 0, 3, 4, 0 };
+        var integers = new[] { 10, -1, -1, 20, 30, -1 };
+
+        // The measured window (MeasureAllocationDelta) and ConsumeSegments<T> are marked
+        // AggressiveOptimization, so their FIRST invocation JIT-compiles them straight to tier-1 — no
+        // tier-0 body and therefore no on-stack replacement of the 10,000-iteration hot loop. These
+        // warm-up calls force that compilation (per generic instantiation) to complete BEFORE the
+        // measured window, so the runner cannot recompile the loop mid-measurement. That mid-measurement
+        // tiered-JIT/OSR recompilation is what allocated ~96 KB on the Windows/Release CI runner while the
+        // Linux runners passed; pinning both methods to tier-1 makes the exact-zero delta deterministic.
+        // The warm-up allocations are discarded (they fall outside the measured before/after reads).
+        for (int warmup = 0; warmup < 3; warmup++)
+            MeasureAllocationDelta(chars, bytes, integers, 2_000, out _);
+
+        long allocatedBytes = MeasureAllocationDelta(chars, bytes, integers, 10_000, out int checksum);
+
+        System.Threading.Volatile.Write(ref _allocationChecksumSink, checksum);
+        Assert.NotEqual(0, checksum);
+        Assert.Equal(0, allocatedBytes);
+    }
+
+    // Fully optimized (tier-1) from the first call and never inlined, so the GC.GetAllocatedBytesForCurrentThread
+    // before/after reads bracket a loop that the JIT will not recompile underneath the measurement.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.NoInlining)]
+    private static long MeasureAllocationDelta(string chars, byte[] bytes, int[] integers, int iterations, out int checksum)
+    {
+        ReadOnlySpan<char> charSpan = chars;
+        ReadOnlySpan<byte> byteSpan = bytes;
+        ReadOnlySpan<int> intSpan = integers;
+
+        int sum = 0;
+        long before = GC.GetAllocatedBytesForCurrentThread();
+
+        for (int iteration = 0; iteration < iterations; iteration++)
+        {
+            sum = unchecked(sum + ConsumeSegments(charSpan, ','));
+            sum = unchecked(sum + ConsumeSegments(byteSpan, (byte)0));
+            sum = unchecked(sum + ConsumeSegments(intSpan, -1));
+        }
+
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        checksum = sum;
+        return allocated;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static int ConsumeSegments<T>(ReadOnlySpan<T> source, T separator)
+        where T : IEquatable<T>
+    {
+        int checksum = 17;
+        foreach (var segment in new SpanSplitEnumerator<T>(source, separator))
+            checksum = unchecked((checksum * 31) + segment.Length);
+
+        return checksum;
     }
 
     // ---------- fuzz tests (char & byte) ----------
