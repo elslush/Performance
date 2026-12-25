@@ -11,16 +11,12 @@ namespace Performance.Extensions;
 /// </summary>
 /// <remarks>
 /// - Default trim set is ASCII: 0x20 (space), 0x09 (tab), 0x0D (CR), 0x0A (LF), 0x0B (VT), 0x0C (FF).
-/// - Span-based overloads return slices into the original buffer (no copying).  
-/// - The <see cref="Memory{T}"/> overload delegates to a
-///   byte-set overload (expected to exist elsewhere) to avoid duplicating logic.
+/// - All overloads return slices into the original buffer without copying.
 /// </remarks>
 public static class Trimming
 {
-    // Common ASCII whitespace set used by all trim helpers.
-    private static readonly SearchValues<byte> Whitespace = SearchValues.Create(stackalloc byte[] { 0x20, 0x09, 0x0D, 0x0A, 0x0B, 0x0C });
-    
-
+    private static readonly SearchValues<byte> Whitespace =
+        SearchValues.Create(stackalloc byte[] { 0x20, 0x09, 0x0A, 0x0B, 0x0C, 0x0D });
 
     /// <summary>
     /// Trims leading and trailing ASCII whitespace from a <see cref="Memory{T}"/>.
@@ -65,10 +61,8 @@ public static class Trimming
     /// </returns>
     public static ReadOnlySpan<byte> TrimStart(this ReadOnlySpan<byte> span)
     {
-        if (span.IsEmpty) return span;
-
         int start = IndexOfFirstNonWhitespace(span);
-        if (start < 0) return ReadOnlySpan<byte>.Empty; // all whitespace
+        if (start < 0) start = span.Length;
         return span[start..];
     }
 
@@ -82,10 +76,8 @@ public static class Trimming
     /// </returns>
     public static Memory<byte> TrimStart(this Memory<byte> memory)
     {
-        if (memory.IsEmpty) return memory;
-
         int start = IndexOfFirstNonWhitespace(memory.Span);
-        if (start < 0) return Memory<byte>.Empty; // all whitespace
+        if (start < 0) start = memory.Length;
         return memory[start..];
     }
 
@@ -99,10 +91,7 @@ public static class Trimming
     /// </returns>
     public static ReadOnlySpan<byte> TrimEnd(this ReadOnlySpan<byte> span)
     {
-        if (span.IsEmpty) return span;
-
         int end = LastIndexOfNonWhitespace(span);
-        if (end < 0) return ReadOnlySpan<byte>.Empty; // all whitespace
         return span[..(end + 1)];
     }
 
@@ -116,10 +105,7 @@ public static class Trimming
     /// </returns>
     public static Memory<byte> TrimEnd(this Memory<byte> memory)
     {
-        if (memory.IsEmpty) return memory;
-
         int end = LastIndexOfNonWhitespace(memory.Span);
-        if (end < 0) return Memory<byte>.Empty; // all whitespace
         return memory[..(end + 1)];
     }
 
@@ -128,7 +114,7 @@ public static class Trimming
     private static (int start, int length) ComputeTrim(ReadOnlySpan<byte> span)
     {
         int start = IndexOfFirstNonWhitespace(span);
-        if (start < 0) return (0, 0);              // all whitespace
+        if (start < 0) return (span.Length, 0);
 
         int end = LastIndexOfNonWhitespace(span);
         return (start, end - start + 1);
@@ -137,8 +123,7 @@ public static class Trimming
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int IndexOfFirstNonWhitespace(ReadOnlySpan<byte> span)
     {
-        int idx = span.IndexOfAnyExcept(Whitespace);
-        return idx; // returns -1 if all bytes are in the whitespace set
+        return span.IndexOfAnyExcept(Whitespace);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

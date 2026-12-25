@@ -18,6 +18,36 @@ namespace Performance.Tests;
 
 public sealed class ResizableByteWriterTests
 {
+    // -------- Interface assignability contract --------
+
+    /// <summary>
+    /// ResizableByteWriter must be assignable to Stream, IBufferWriter&lt;byte&gt;,
+    /// and IMemoryOwner&lt;byte&gt;. This pins the concrete type's public contract explicitly,
+    /// verifying both the compile-time inheritance/implementation and the runtime type identity.
+    /// </summary>
+    [Fact]
+    public void ResizableByteWriter_IsAssignableTo_Stream_IBufferWriter_IMemoryOwner()
+    {
+        // Compile-time assignability (fails to build if the type stops implementing any interface).
+        using var writer = new ResizableByteWriter();
+        Stream asStream = writer;
+        IBufferWriter<byte> asBufferWriter = writer;
+        IMemoryOwner<byte> asMemoryOwner = writer;
+
+        Assert.NotNull(asStream);
+        Assert.NotNull(asBufferWriter);
+        Assert.NotNull(asMemoryOwner);
+
+        // Runtime assignability of the concrete type to each contract.
+        Assert.True(typeof(Stream).IsAssignableFrom(typeof(ResizableByteWriter)));
+        Assert.True(typeof(IBufferWriter<byte>).IsAssignableFrom(typeof(ResizableByteWriter)));
+        Assert.True(typeof(IMemoryOwner<byte>).IsAssignableFrom(typeof(ResizableByteWriter)));
+
+        Assert.IsAssignableFrom<Stream>(writer);
+        Assert.IsAssignableFrom<IBufferWriter<byte>>(writer);
+        Assert.IsAssignableFrom<IMemoryOwner<byte>>(writer);
+    }
+
     // -------- Stream surface tests --------
 
     [Fact]

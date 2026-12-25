@@ -1008,4 +1008,198 @@ public partial class TrimmingTests
         Assert.Equal(9000, result.Length);
         Assert.True(result.ToArray().All(b => b == 0x41));
     }
+
+    [Theory]
+    [InlineData((byte)0x20)]
+    [InlineData((byte)0x09)]
+    [InlineData((byte)0x0A)]
+    [InlineData((byte)0x0B)]
+    [InlineData((byte)0x0C)]
+    [InlineData((byte)0x0D)]
+    public void AllOverloads_TrimExactlyTheSixAsciiWhitespaceBytes(byte whitespace)
+    {
+        byte[] bytes = new byte[] { whitespace, 0x41, whitespace };
+        Memory<byte> memory = bytes;
+        ReadOnlySpan<byte> span = bytes;
+
+        Assert.True(memory.Trim().Span.SequenceEqual(new byte[] { 0x41 }));
+        Assert.True(memory.TrimStart().Span.SequenceEqual(new byte[] { 0x41, whitespace }));
+        Assert.True(memory.TrimEnd().Span.SequenceEqual(new byte[] { whitespace, 0x41 }));
+        Assert.True(span.Trim().SequenceEqual(new byte[] { 0x41 }));
+        Assert.True(span.TrimStart().SequenceEqual(new byte[] { 0x41, whitespace }));
+        Assert.True(span.TrimEnd().SequenceEqual(new byte[] { whitespace, 0x41 }));
+    }
+
+    [Theory]
+    [InlineData((byte)0x00)]
+    [InlineData((byte)0xA0)]
+    public void AllOverloads_PreserveBytesOutsideTheTrimSet(byte excluded)
+    {
+        byte[] bytes = new byte[] { excluded, 0x41, excluded };
+        Memory<byte> memory = bytes;
+        ReadOnlySpan<byte> span = bytes;
+
+        Assert.True(memory.Trim().Span.SequenceEqual(bytes));
+        Assert.True(memory.TrimStart().Span.SequenceEqual(bytes));
+        Assert.True(memory.TrimEnd().Span.SequenceEqual(bytes));
+        Assert.True(span.Trim().SequenceEqual(bytes));
+        Assert.True(span.TrimStart().SequenceEqual(bytes));
+        Assert.True(span.TrimEnd().SequenceEqual(bytes));
+    }
+
+    [Fact]
+    public void AllOverloads_HandleEmptyAllWhitespaceAndNoWhitespaceInputs()
+    {
+        byte[] allWhitespace = new byte[] { 0x20, 0x09, 0x0A, 0x0B, 0x0C, 0x0D };
+        byte[] noWhitespace = new byte[] { 0x00, 0x41, 0xA0 };
+
+        AssertAllDirections(Memory<byte>.Empty, ReadOnlySpan<byte>.Empty, 0, 0, 0);
+        AssertAllDirections(allWhitespace.AsMemory(), allWhitespace, 0, 0, 0);
+        AssertAllDirections(noWhitespace.AsMemory(), noWhitespace, 3, 3, 3);
+    }
+
+    [Fact]
+    public void AllOverloads_ReturnSourceBackedSlicesAtTheExpectedOffsets()
+    {
+        byte[] backing = new byte[] { 0x20, 0x09, 0x41, 0x42, 0x0A, 0x0D };
+        Memory<byte> memory = backing;
+        ReadOnlySpan<byte> span = backing;
+        Memory<byte> trimmedMemory = memory.Trim();
+        Memory<byte> startTrimmedMemory = memory.TrimStart();
+        Memory<byte> endTrimmedMemory = memory.TrimEnd();
+        ReadOnlySpan<byte> trimmedSpan = span.Trim();
+        ReadOnlySpan<byte> startTrimmedSpan = span.TrimStart();
+        ReadOnlySpan<byte> endTrimmedSpan = span.TrimEnd();
+
+        AssertMemorySlice(trimmedMemory, backing, 2, 2);
+        AssertMemorySlice(startTrimmedMemory, backing, 2, 4);
+        AssertMemorySlice(endTrimmedMemory, backing, 0, 4);
+        AssertSpanSlice(span, trimmedSpan, 2, 2);
+        AssertSpanSlice(span, startTrimmedSpan, 2, 4);
+        AssertSpanSlice(span, endTrimmedSpan, 0, 4);
+
+        backing[0] = 0x59;
+        backing[2] = 0x58;
+        Assert.Equal(0x58, trimmedMemory.Span[0]);
+        Assert.Equal(0x58, startTrimmedMemory.Span[0]);
+        Assert.Equal(0x59, endTrimmedMemory.Span[0]);
+        Assert.Equal(0x58, trimmedSpan[0]);
+        Assert.Equal(0x58, startTrimmedSpan[0]);
+        Assert.Equal(0x59, endTrimmedSpan[0]);
+
+        byte[] allWhitespace = new byte[] { 0x20, 0x09 };
+        AssertMemorySlice(allWhitespace.AsMemory().Trim(), allWhitespace, 2, 0);
+        AssertMemorySlice(allWhitespace.AsMemory().TrimStart(), allWhitespace, 2, 0);
+        AssertMemorySlice(allWhitespace.AsMemory().TrimEnd(), allWhitespace, 0, 0);
+        AssertSpanSlice(allWhitespace, ((ReadOnlySpan<byte>)allWhitespace).Trim(), 2, 0);
+        AssertSpanSlice(allWhitespace, ((ReadOnlySpan<byte>)allWhitespace).TrimStart(), 2, 0);
+        AssertSpanSlice(allWhitespace, ((ReadOnlySpan<byte>)allWhitespace).TrimEnd(), 0, 0);
+    }
+
+    [Fact]
+    public void AllOverloads_AllocateZeroBytesAcrossTenThousandRetainedIterations()
+    {
+        byte[] bytes = new byte[] { 0x20, 0x09, 0x41, 0x42, 0x43, 0x0A, 0x0D };
+        Memory<byte> memory = bytes;
+        ReadOnlySpan<byte> span = bytes;
+
+        // Exercise every overload enough to promote and install tiered code before sampling.
+        // The second phase runs after the background compiler has had a settling point, so
+        // runtime/JIT initialization cannot be charged to the first measured overload.
+        const int warmupIterations = 20_000;
+        int warmupChecksum = 0;
+        for (int phase = 0; phase < 2; phase++)
+        {
+            for (int i = 0; i < warmupIterations; i++)
+            {
+                warmupChecksum += memory.Trim().Length;
+                warmupChecksum += memory.TrimStart().Length;
+                warmupChecksum += memory.TrimEnd().Length;
+                warmupChecksum += span.Trim().Length;
+                warmupChecksum += span.TrimStart().Length;
+                warmupChecksum += span.TrimEnd().Length;
+            }
+
+            Thread.Sleep(100);
+        }
+
+        int checksum = memory.Trim().Length + memory.TrimStart().Length + memory.TrimEnd().Length
+            + span.Trim().Length + span.TrimStart().Length + span.TrimEnd().Length;
+
+        const int iterations = 10_000;
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < iterations; i++) checksum += memory.Trim().Length;
+        long trimMemoryAllocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < iterations; i++) checksum += memory.TrimStart().Length;
+        long trimStartMemoryAllocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < iterations; i++) checksum += memory.TrimEnd().Length;
+        long trimEndMemoryAllocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < iterations; i++) checksum += span.Trim().Length;
+        long trimSpanAllocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < iterations; i++) checksum += span.TrimStart().Length;
+        long trimStartSpanAllocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < iterations; i++) checksum += span.TrimEnd().Length;
+        long trimEndSpanAllocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(1_040_000, warmupChecksum);
+        Assert.Equal(260_026, checksum);
+        Assert.Equal(0L, trimMemoryAllocated);
+        Assert.Equal(0L, trimStartMemoryAllocated);
+        Assert.Equal(0L, trimEndMemoryAllocated);
+        Assert.Equal(0L, trimSpanAllocated);
+        Assert.Equal(0L, trimStartSpanAllocated);
+        Assert.Equal(0L, trimEndSpanAllocated);
+    }
+
+    private static void AssertAllDirections(
+        Memory<byte> memory,
+        ReadOnlySpan<byte> span,
+        int trimLength,
+        int trimStartLength,
+        int trimEndLength)
+    {
+        Assert.Equal(trimLength, memory.Trim().Length);
+        Assert.Equal(trimStartLength, memory.TrimStart().Length);
+        Assert.Equal(trimEndLength, memory.TrimEnd().Length);
+        Assert.Equal(trimLength, span.Trim().Length);
+        Assert.Equal(trimStartLength, span.TrimStart().Length);
+        Assert.Equal(trimEndLength, span.TrimEnd().Length);
+    }
+
+    private static void AssertMemorySlice(
+        Memory<byte> actual,
+        byte[] expectedArray,
+        int expectedOffset,
+        int expectedLength)
+    {
+        Assert.True(System.Runtime.InteropServices.MemoryMarshal.TryGetArray(
+            (ReadOnlyMemory<byte>)actual,
+            out ArraySegment<byte> segment));
+        Assert.Same(expectedArray, segment.Array);
+        Assert.Equal(expectedOffset, segment.Offset);
+        Assert.Equal(expectedLength, segment.Count);
+    }
+
+    private static void AssertSpanSlice(
+        ReadOnlySpan<byte> source,
+        ReadOnlySpan<byte> actual,
+        int expectedOffset,
+        int expectedLength)
+    {
+        nint offset = System.Runtime.CompilerServices.Unsafe.ByteOffset(
+            ref System.Runtime.InteropServices.MemoryMarshal.GetReference(source),
+            ref System.Runtime.InteropServices.MemoryMarshal.GetReference(actual));
+        Assert.Equal((nint)expectedOffset, offset);
+        Assert.Equal(expectedLength, actual.Length);
+    }
 }

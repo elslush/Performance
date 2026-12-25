@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Standalone native-AOT proof harness.
+
+    This project is intentionally isolated from BenchmarkDotNet (which is not
+    trim/AOT safe). It touches BOTH buffer writer types and is published with
+    PublishAot=true to prove the Buffers types compile cleanly through the full
+    native-AOT (ILC) toolchain with the trim/AOT analyzers on.
+
+    All trim/AOT analyzers are enabled so any IL2xxx/IL3xxx issue in the Buffers
+    types would surface here as a warning (and, with TreatWarningsAsErrors, an error).
+
+    It is NOT part of Performance.slnx and is not referenced by any other project,
+    so it does not affect the regular build/test gate; it is exercised on demand via
+    `dotnet publish AotHarness/AotHarness.csproj -c Release -r linux-x64`.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+
+    <!-- Central Package Management is on at the repo root; this project has no
+         PackageReferences so it does not need version entries there. -->
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+
+    <PublishAot>true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\Performance\Performance.csproj" />
+  </ItemGroup>
+
+</Project>

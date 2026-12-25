@@ -1,5 +1,7 @@
 using System.Reflection;
 
+using BenchmarkDotNet.Attributes;
+
 using Performance.Benchmarks.Benches;
 using Performance.Buffers;
 
@@ -9,6 +11,39 @@ namespace Performance.Benchmarks.Benches.UnitTests;
 
 public class ReusableLinkedArrayBufferWriterShortStreamingBenchTests
 {
+    [Fact]
+    public void PublishedParameters_AreCoveredByExecutableCases()
+    {
+        int[] expectedTotalBytes = [64, 256, 1_024, 4_096];
+        int[] expectedChunkSizes = [8, 32, 128];
+        var expectedCases = expectedTotalBytes
+            .SelectMany(totalBytes => expectedChunkSizes.Select(chunkSize => (totalBytes, chunkSize)))
+            .ToArray();
+        var executableCases = PublishedCartesianCases()
+            .Select(row => ((int)row[0], (int)row[1]))
+            .ToArray();
+
+        Assert.Equal(expectedTotalBytes, GetPublishedParameters(
+            nameof(ReusableLinkedArrayBufferWriterShortStreamingBench.TotalBytes)));
+        Assert.Equal(expectedChunkSizes, GetPublishedParameters(
+            nameof(ReusableLinkedArrayBufferWriterShortStreamingBench.ChunkSize)));
+        Assert.Equal(12, executableCases.Length);
+        Assert.Equal(expectedCases, executableCases);
+    }
+
+    public static IEnumerable<object[]> PublishedCartesianCases()
+    {
+        foreach (int totalBytes in GetPublishedParameters(
+                     nameof(ReusableLinkedArrayBufferWriterShortStreamingBench.TotalBytes)))
+        {
+            foreach (int chunkSize in GetPublishedParameters(
+                         nameof(ReusableLinkedArrayBufferWriterShortStreamingBench.ChunkSize)))
+            {
+                yield return [totalBytes, chunkSize];
+            }
+        }
+    }
+
     [Fact]
     public void GlobalSetup_InitializesWriters_Source_AndSink()
     {
@@ -24,110 +59,95 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBenchTests
         var resizable = GetField<ResizableByteWriter>(bench, "_resizableWriter");
         var linked = GetField<ReusableLinkedArrayBufferWriter>(bench, "_linkedWriter");
         var linkedFirst = GetField<ReusableLinkedArrayBufferWriter>(bench, "_linkedFirstWriter");
-        var sink = GetField<object>(bench, "_sink");
 
         Assert.Equal(1_024, source.Length);
         Assert.Equal(0, resizable.WrittenSpan.Length);
         Assert.Equal(0, linked.TotalWritten);
         Assert.Equal(0, linkedFirst.TotalWritten);
-        Assert.Equal(0L, GetSinkBytesWritten(sink));
+        Assert.Equal(0L, bench.BytesWritten);
+        Assert.Equal(0, bench.WriteCalls);
     }
 
     [Theory]
-    [InlineData(64, 8)]
-    [InlineData(1_024, 32)]
-    [InlineData(4_096, 128)]
+    [MemberData(nameof(PublishedCartesianCases))]
     public async Task Resizable_WriteThenFlushAsync_WritesExpectedBytes_AndCleanupResetsSink(
         int totalBytes,
         int chunkSize)
     {
         var bench = CreateBench(totalBytes, chunkSize);
 
-        await bench.Resizable_WriteThenFlushAsync();
+        ulong result = await bench.Resizable_WriteThenFlushAsync();
 
-        var sink = GetField<object>(bench, "_sink");
         var writer = GetField<ResizableByteWriter>(bench, "_resizableWriter");
-        Assert.Equal(totalBytes, GetSinkBytesWritten(sink));
+        AssertStreamObservation(bench, totalBytes, result);
         Assert.Equal(0, writer.WrittenSpan.Length);
 
         bench.Cleanup();
-        Assert.Equal(0L, GetSinkBytesWritten(sink));
+        Assert.Equal(0L, bench.BytesWritten);
     }
 
     [Theory]
-    [InlineData(64, 8)]
-    [InlineData(1_024, 32)]
-    [InlineData(4_096, 128)]
+    [MemberData(nameof(PublishedCartesianCases))]
     public async Task Linked_WriteThenFlushAsync_WritesExpectedBytes_AndResetsWriter(
         int totalBytes,
         int chunkSize)
     {
         var bench = CreateBench(totalBytes, chunkSize);
 
-        await bench.Linked_WriteThenFlushAsync();
+        ulong result = await bench.Linked_WriteThenFlushAsync();
 
-        var sink = GetField<object>(bench, "_sink");
         var writer = GetField<ReusableLinkedArrayBufferWriter>(bench, "_linkedWriter");
-        Assert.Equal(totalBytes, GetSinkBytesWritten(sink));
+        AssertStreamObservation(bench, totalBytes, result);
         Assert.Equal(0, writer.TotalWritten);
 
         bench.Cleanup();
-        Assert.Equal(0L, GetSinkBytesWritten(sink));
+        Assert.Equal(0L, bench.BytesWritten);
     }
 
     [Theory]
-    [InlineData(64, 8)]
-    [InlineData(1_024, 32)]
-    [InlineData(4_096, 128)]
+    [MemberData(nameof(PublishedCartesianCases))]
     public async Task Linked_SpanThenFlushAsync_WritesExpectedBytes_AndResetsWriter(
         int totalBytes,
         int chunkSize)
     {
         var bench = CreateBench(totalBytes, chunkSize);
 
-        await bench.Linked_SpanThenFlushAsync();
+        ulong result = await bench.Linked_SpanThenFlushAsync();
 
-        var sink = GetField<object>(bench, "_sink");
         var writer = GetField<ReusableLinkedArrayBufferWriter>(bench, "_linkedWriter");
-        Assert.Equal(totalBytes, GetSinkBytesWritten(sink));
+        AssertStreamObservation(bench, totalBytes, result);
         Assert.Equal(0, writer.TotalWritten);
 
         bench.Cleanup();
-        Assert.Equal(0L, GetSinkBytesWritten(sink));
+        Assert.Equal(0L, bench.BytesWritten);
     }
 
     [Theory]
-    [InlineData(64, 8)]
-    [InlineData(1_024, 32)]
-    [InlineData(4_096, 128)]
+    [MemberData(nameof(PublishedCartesianCases))]
     public async Task LinkedFirst_WriteThenFlushAsync_WritesExpectedBytes_AndResetsWriter(
         int totalBytes,
         int chunkSize)
     {
         var bench = CreateBench(totalBytes, chunkSize);
 
-        await bench.LinkedFirst_WriteThenFlushAsync();
+        ulong result = await bench.LinkedFirst_WriteThenFlushAsync();
 
-        var sink = GetField<object>(bench, "_sink");
         var writer = GetField<ReusableLinkedArrayBufferWriter>(bench, "_linkedFirstWriter");
-        Assert.Equal(totalBytes, GetSinkBytesWritten(sink));
+        AssertStreamObservation(bench, totalBytes, result);
         Assert.Equal(0, writer.TotalWritten);
     }
 
     [Theory]
-    [InlineData(64, 8)]
-    [InlineData(1_024, 32)]
-    [InlineData(4_096, 128)]
+    [MemberData(nameof(PublishedCartesianCases))]
     public async Task LinkedPool_WriteThenFlushAsync_WritesExpectedBytes_AndReturnedWriterIsReset(
         int totalBytes,
         int chunkSize)
     {
         var bench = CreateBench(totalBytes, chunkSize);
 
-        await bench.LinkedPool_WriteThenFlushAsync();
+        ulong result = await bench.LinkedPool_WriteThenFlushAsync();
 
-        var sink = GetField<object>(bench, "_sink");
-        Assert.Equal(totalBytes, GetSinkBytesWritten(sink));
+        AssertStreamObservation(bench, totalBytes, result);
 
         var pooledWriter = ReusableLinkedArrayBufferWriterPool.Rent();
         Assert.Equal(0, pooledWriter.TotalWritten);
@@ -135,19 +155,16 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBenchTests
     }
 
     [Theory]
-    [InlineData(64, 8)]
-    [InlineData(1_024, 32)]
-    [InlineData(4_096, 128)]
+    [MemberData(nameof(PublishedCartesianCases))]
     public async Task LinkedPool_SpanThenFlushAsync_WritesExpectedBytes_AndReturnedWriterIsReset(
         int totalBytes,
         int chunkSize)
     {
         var bench = CreateBench(totalBytes, chunkSize);
 
-        await bench.LinkedPool_SpanThenFlushAsync();
+        ulong result = await bench.LinkedPool_SpanThenFlushAsync();
 
-        var sink = GetField<object>(bench, "_sink");
-        Assert.Equal(totalBytes, GetSinkBytesWritten(sink));
+        AssertStreamObservation(bench, totalBytes, result);
 
         var pooledWriter = ReusableLinkedArrayBufferWriterPool.Rent();
         Assert.Equal(0, pooledWriter.TotalWritten);
@@ -175,13 +192,25 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBenchTests
         return (T)value!;
     }
 
-    private static long GetSinkBytesWritten(object sink)
+    private static void AssertStreamObservation(
+        ReusableLinkedArrayBufferWriterShortStreamingBench bench,
+        int totalBytes,
+        ulong result)
     {
-        var property = sink.GetType().GetProperty("BytesWritten", BindingFlags.Instance | BindingFlags.Public);
-        Assert.NotNull(property);
+        Assert.Equal(totalBytes, bench.BytesWritten);
+        Assert.Equal(1, bench.WriteCalls);
+        Assert.Equal(totalBytes, bench.MaxWriteBytes);
+        Assert.Equal(bench.SourceChecksum, bench.Checksum);
+        Assert.Equal(bench.SourceChecksum, result);
+    }
 
-        var value = property!.GetValue(sink);
-        Assert.IsType<long>(value);
-        return (long)value!;
+    private static int[] GetPublishedParameters(string fieldName)
+    {
+        var field = typeof(ReusableLinkedArrayBufferWriterShortStreamingBench).GetField(fieldName);
+        Assert.NotNull(field);
+
+        var parameters = field!.GetCustomAttribute<ParamsAttribute>();
+        Assert.NotNull(parameters);
+        return parameters!.Values.Cast<int>().ToArray();
     }
 }

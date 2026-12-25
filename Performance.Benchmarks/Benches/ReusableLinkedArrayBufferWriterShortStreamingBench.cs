@@ -8,6 +8,9 @@ namespace Performance.Benchmarks.Benches;
 [HideColumns("Error", "StdDev", "Median")]
 public class ReusableLinkedArrayBufferWriterShortStreamingBench
 {
+    private const ulong ChecksumOffset = 14_695_981_039_346_656_037UL;
+    private const ulong ChecksumPrime = 1_099_511_628_211UL;
+
     [Params(64, 256, 1_024, 4_096)]
     public int TotalBytes;
 
@@ -19,6 +22,12 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
     private ReusableLinkedArrayBufferWriter _linkedWriter = null!;
     private ReusableLinkedArrayBufferWriter _linkedFirstWriter = null!;
     private CountingWriteStream _sink = null!;
+
+    internal long BytesWritten => _sink.BytesWritten;
+    internal int WriteCalls => _sink.WriteCalls;
+    internal int MaxWriteBytes => _sink.MaxWriteBytes;
+    internal ulong Checksum => _sink.Checksum;
+    internal ulong SourceChecksum => ComputeChecksum(_source);
 
     [GlobalSetup]
     public void GlobalSetup()
@@ -42,50 +51,67 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
     }
 
     [Benchmark(Baseline = true, Description = "Resizable.Write+FlushAsync")]
-    public async ValueTask Resizable_WriteThenFlushAsync()
+    public async ValueTask<ulong> Resizable_WriteThenFlushAsync()
     {
         FillResizableWritePath();
         await _sink.WriteAsync(_resizableWriter.WrittenMemory, CancellationToken.None).ConfigureAwait(false);
         _resizableWriter.Reset();
+        return _sink.Checksum;
     }
 
     [Benchmark(Description = "Linked.Write+WriteToResetAsync")]
-    public async ValueTask Linked_WriteThenFlushAsync()
+    public async ValueTask<ulong> Linked_WriteThenFlushAsync()
     {
         FillLinkedWritePath(_linkedWriter);
         await _linkedWriter.WriteToAndResetAsync(_sink, CancellationToken.None).ConfigureAwait(false);
+        return _sink.Checksum;
     }
 
     [Benchmark(Description = "Linked.GetSpan+WriteToResetAsync")]
-    public async ValueTask Linked_SpanThenFlushAsync()
+    public async ValueTask<ulong> Linked_SpanThenFlushAsync()
     {
         FillLinkedSpanAdvancePath(_linkedWriter);
         await _linkedWriter.WriteToAndResetAsync(_sink, CancellationToken.None).ConfigureAwait(false);
+        return _sink.Checksum;
     }
 
     [Benchmark(Description = "LinkedFirst.Write+WriteToResetAsync")]
-    public async ValueTask LinkedFirst_WriteThenFlushAsync()
+    public async ValueTask<ulong> LinkedFirst_WriteThenFlushAsync()
     {
         FillLinkedWritePath(_linkedFirstWriter);
         await _linkedFirstWriter.WriteToAndResetAsync(_sink, CancellationToken.None).ConfigureAwait(false);
+        return _sink.Checksum;
     }
 
     [Benchmark(Description = "LinkedPool.Rent+Write+Flush+Return")]
-    public async ValueTask LinkedPool_WriteThenFlushAsync()
+    public async ValueTask<ulong> LinkedPool_WriteThenFlushAsync()
     {
         var writer = ReusableLinkedArrayBufferWriterPool.Rent();
         FillLinkedWritePath(writer);
         await writer.WriteToAndResetAsync(_sink, CancellationToken.None).ConfigureAwait(false);
         ReusableLinkedArrayBufferWriterPool.Return(writer);
+        return _sink.Checksum;
     }
 
     [Benchmark(Description = "LinkedPool.Rent+Span+Flush+Return")]
-    public async ValueTask LinkedPool_SpanThenFlushAsync()
+    public async ValueTask<ulong> LinkedPool_SpanThenFlushAsync()
     {
         var writer = ReusableLinkedArrayBufferWriterPool.Rent();
         FillLinkedSpanAdvancePath(writer);
         await writer.WriteToAndResetAsync(_sink, CancellationToken.None).ConfigureAwait(false);
         ReusableLinkedArrayBufferWriterPool.Return(writer);
+        return _sink.Checksum;
+    }
+
+    private static ulong ComputeChecksum(ReadOnlySpan<byte> source)
+    {
+        ulong checksum = ChecksumOffset;
+        foreach (byte value in source)
+        {
+            checksum = unchecked((checksum ^ value) * ChecksumPrime);
+        }
+
+        return checksum;
     }
 
     private void FillResizableWritePath()
@@ -120,7 +146,14 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
     private sealed class CountingWriteStream : Stream
     {
         private long _bytesWritten;
+        private int _writeCalls;
+        private int _maxWriteBytes;
+        private ulong _checksum = ChecksumOffset;
+
         public long BytesWritten => _bytesWritten;
+        public int WriteCalls => _writeCalls;
+        public int MaxWriteBytes => _maxWriteBytes;
+        public ulong Checksum => _checksum;
 
         public override bool CanRead => false;
         public override bool CanSeek => false;
@@ -132,7 +165,13 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
             set => throw new NotSupportedException();
         }
 
-        public void Reset() => _bytesWritten = 0;
+        public void Reset()
+        {
+            _bytesWritten = 0;
+            _writeCalls = 0;
+            _maxWriteBytes = 0;
+            _checksum = ChecksumOffset;
+        }
 
         public override void Flush()
         {
@@ -144,24 +183,37 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
 
         public override void Write(byte[] buffer, int offset, int count)
         {
-            _bytesWritten += count;
+            Record(buffer.AsSpan(offset, count));
         }
 
         public override void Write(ReadOnlySpan<byte> buffer)
         {
-            _bytesWritten += buffer.Length;
+            Record(buffer);
         }
 
         public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
-            _bytesWritten += count;
+            cancellationToken.ThrowIfCancellationRequested();
+            Record(buffer.AsSpan(offset, count));
             return Task.CompletedTask;
         }
 
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            _bytesWritten += buffer.Length;
+            cancellationToken.ThrowIfCancellationRequested();
+            Record(buffer.Span);
             return ValueTask.CompletedTask;
+        }
+
+        private void Record(ReadOnlySpan<byte> buffer)
+        {
+            _bytesWritten += buffer.Length;
+            _writeCalls++;
+            _maxWriteBytes = Math.Max(_maxWriteBytes, buffer.Length);
+            foreach (byte value in buffer)
+            {
+                _checksum = unchecked((_checksum ^ value) * ChecksumPrime);
+            }
         }
     }
 }

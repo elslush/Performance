@@ -1,5 +1,7 @@
 using System.Reflection;
 
+using BenchmarkDotNet.Attributes;
+
 using Performance.Benchmarks.Benches;
 using Performance.Buffers;
 
@@ -9,6 +11,39 @@ namespace Performance.Benchmarks.Benches.UnitTests;
 
 public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBenchTests
 {
+    [Fact]
+    public void PublishedParameters_AreCoveredByExecutableCases()
+    {
+        int[] expectedTotalBytes = [4_096, 65_536];
+        int[] expectedChunkSizes = [16, 256, 4_096];
+        var expectedCases = expectedTotalBytes
+            .SelectMany(totalBytes => expectedChunkSizes.Select(chunkSize => (totalBytes, chunkSize)))
+            .ToArray();
+        var executableCases = PublishedCartesianCases()
+            .Select(row => ((int)row[0], (int)row[1]))
+            .ToArray();
+
+        Assert.Equal(expectedTotalBytes, GetPublishedParameters(
+            nameof(ReusableLinkedArrayBufferWriterVsResizableByteWriterBench.TotalBytes)));
+        Assert.Equal(expectedChunkSizes, GetPublishedParameters(
+            nameof(ReusableLinkedArrayBufferWriterVsResizableByteWriterBench.ChunkSize)));
+        Assert.Equal(6, executableCases.Length);
+        Assert.Equal(expectedCases, executableCases);
+    }
+
+    public static IEnumerable<object[]> PublishedCartesianCases()
+    {
+        foreach (int totalBytes in GetPublishedParameters(
+                     nameof(ReusableLinkedArrayBufferWriterVsResizableByteWriterBench.TotalBytes)))
+        {
+            foreach (int chunkSize in GetPublishedParameters(
+                         nameof(ReusableLinkedArrayBufferWriterVsResizableByteWriterBench.ChunkSize)))
+            {
+                yield return [totalBytes, chunkSize];
+            }
+        }
+    }
+
     [Fact]
     public void GlobalSetup_InitializesWriters_AndSource()
     {
@@ -31,16 +66,15 @@ public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBenchTests
     }
 
     [Theory]
-    [InlineData(4_096, 16)]
-    [InlineData(65_536, 16)]
-    [InlineData(65_536, 256)]
+    [MemberData(nameof(PublishedCartesianCases))]
     public void Resizable_WriteChunked_WritesExpectedCount_AndCleanupResets(int totalBytes, int chunkSize)
     {
         var bench = CreateBench(totalBytes, chunkSize);
 
-        bench.Resizable_WriteChunked();
+        int result = bench.Resizable_WriteChunked();
 
         var writer = GetField<ResizableByteWriter>(bench, "_resizableWriter");
+        Assert.Equal(totalBytes, result);
         Assert.Equal(totalBytes, writer.WrittenSpan.Length);
 
         bench.Cleanup();
@@ -48,16 +82,15 @@ public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBenchTests
     }
 
     [Theory]
-    [InlineData(4_096, 16)]
-    [InlineData(65_536, 16)]
-    [InlineData(65_536, 256)]
+    [MemberData(nameof(PublishedCartesianCases))]
     public void Linked_WriteChunked_WritesExpectedCount_AndCleanupResets(int totalBytes, int chunkSize)
     {
         var bench = CreateBench(totalBytes, chunkSize);
 
-        bench.Linked_WriteChunked();
+        int result = bench.Linked_WriteChunked();
 
         var writer = GetField<ReusableLinkedArrayBufferWriter>(bench, "_linkedWriter");
+        Assert.Equal(totalBytes, result);
         Assert.Equal(totalBytes, writer.TotalWritten);
 
         bench.Cleanup();
@@ -65,16 +98,15 @@ public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBenchTests
     }
 
     [Theory]
-    [InlineData(4_096, 16)]
-    [InlineData(65_536, 16)]
-    [InlineData(65_536, 4_096)]
+    [MemberData(nameof(PublishedCartesianCases))]
     public void Resizable_WriteSpanAdvanceChunked_WritesExpectedCount_AndCleanupResets(int totalBytes, int chunkSize)
     {
         var bench = CreateBench(totalBytes, chunkSize);
 
-        bench.Resizable_WriteSpanAdvanceChunked();
+        int result = bench.Resizable_WriteSpanAdvanceChunked();
 
         var writer = GetField<ResizableByteWriter>(bench, "_resizableWriter");
+        Assert.Equal(totalBytes, result);
         Assert.Equal(totalBytes, writer.WrittenSpan.Length);
 
         bench.Cleanup();
@@ -82,16 +114,15 @@ public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBenchTests
     }
 
     [Theory]
-    [InlineData(4_096, 16)]
-    [InlineData(65_536, 16)]
-    [InlineData(65_536, 4_096)]
+    [MemberData(nameof(PublishedCartesianCases))]
     public void Linked_WriteSpanAdvanceChunked_WritesExpectedCount_AndCleanupResets(int totalBytes, int chunkSize)
     {
         var bench = CreateBench(totalBytes, chunkSize);
 
-        bench.Linked_WriteSpanAdvanceChunked();
+        int result = bench.Linked_WriteSpanAdvanceChunked();
 
         var writer = GetField<ReusableLinkedArrayBufferWriter>(bench, "_linkedWriter");
+        Assert.Equal(totalBytes, result);
         Assert.Equal(totalBytes, writer.TotalWritten);
 
         bench.Cleanup();
@@ -99,30 +130,28 @@ public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBenchTests
     }
 
     [Theory]
-    [InlineData(4_096, 16)]
-    [InlineData(65_536, 16)]
-    [InlineData(65_536, 256)]
+    [MemberData(nameof(PublishedCartesianCases))]
     public void LinkedPool_RentWriteReturn_LeavesPooledWriterReset(int totalBytes, int chunkSize)
     {
         var bench = CreateBench(totalBytes, chunkSize);
 
-        bench.LinkedPool_RentWriteReturn();
+        int result = bench.LinkedPool_RentWriteReturn();
 
+        Assert.Equal(totalBytes, result);
         var pooled = ReusableLinkedArrayBufferWriterPool.Rent();
         Assert.Equal(0, pooled.TotalWritten);
         ReusableLinkedArrayBufferWriterPool.Return(pooled);
     }
 
     [Theory]
-    [InlineData(4_096, 16)]
-    [InlineData(65_536, 16)]
-    [InlineData(65_536, 256)]
+    [MemberData(nameof(PublishedCartesianCases))]
     public void LinkedPool_RentSpanAdvanceReturn_LeavesPooledWriterReset(int totalBytes, int chunkSize)
     {
         var bench = CreateBench(totalBytes, chunkSize);
 
-        bench.LinkedPool_RentSpanAdvanceReturn();
+        int result = bench.LinkedPool_RentSpanAdvanceReturn();
 
+        Assert.Equal(totalBytes, result);
         var pooled = ReusableLinkedArrayBufferWriterPool.Rent();
         Assert.Equal(0, pooled.TotalWritten);
         ReusableLinkedArrayBufferWriterPool.Return(pooled);
@@ -147,5 +176,15 @@ public class ReusableLinkedArrayBufferWriterVsResizableByteWriterBenchTests
         var value = field!.GetValue(instance);
         Assert.NotNull(value);
         return (T)value!;
+    }
+
+    private static int[] GetPublishedParameters(string fieldName)
+    {
+        var field = typeof(ReusableLinkedArrayBufferWriterVsResizableByteWriterBench).GetField(fieldName);
+        Assert.NotNull(field);
+
+        var parameters = field!.GetCustomAttribute<ParamsAttribute>();
+        Assert.NotNull(parameters);
+        return parameters!.Values.Cast<int>().ToArray();
     }
 }

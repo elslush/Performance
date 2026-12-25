@@ -8,6 +8,9 @@ namespace Performance.Benchmarks.Benches;
 [HideColumns("Error", "StdDev", "Median")]
 public class ReusableLinkedArrayBufferWriterLargePayloadBench
 {
+    private const ulong ChecksumOffset = 14_695_981_039_346_656_037UL;
+    private const ulong ChecksumPrime = 1_099_511_628_211UL;
+
     [Params(262_144, 1_048_576, 4_194_304, 16_777_216)]
     public int TotalBytes;
 
@@ -19,6 +22,18 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
     private ReusableLinkedArrayBufferWriter _linkedWriter = null!;
     private CountingWriteStream _streamSink = null!;
     private CountingSegmentConsumer _segmentSink = null!;
+
+    internal long StreamBytesWritten => _streamSink.BytesWritten;
+    internal int StreamWriteCalls => _streamSink.WriteCalls;
+    internal int MinStreamWriteBytes => _streamSink.MinWriteBytes;
+    internal int MaxStreamWriteBytes => _streamSink.MaxWriteBytes;
+    internal ulong StreamChecksum => _streamSink.Checksum;
+    internal long SegmentBytesConsumed => _segmentSink.BytesConsumed;
+    internal int SegmentsConsumed => _segmentSink.SegmentsConsumed;
+    internal int MinSegmentBytes => _segmentSink.MinSegmentBytes;
+    internal int MaxSegmentBytes => _segmentSink.MaxSegmentBytes;
+    internal ulong SegmentChecksum => _segmentSink.Checksum;
+    internal ulong SourceChecksum => ComputeChecksum(_source);
 
     [GlobalSetup]
     public void GlobalSetup()
@@ -42,38 +57,42 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
     }
 
     [Benchmark(Baseline = true, Description = "Resizable.Fill+SingleFlush")]
-    public async ValueTask Resizable_FillThenSingleFlushAsync()
+    public async ValueTask<ulong> Resizable_FillThenSingleFlushAsync()
     {
         FillResizableWritePath();
         await _streamSink.WriteAsync(_resizableWriter.WrittenMemory, CancellationToken.None).ConfigureAwait(false);
         _resizableWriter.Reset();
+        return _streamSink.Checksum;
     }
 
     [Benchmark(Description = "Linked.Fill+SegmentFlush")]
-    public async ValueTask Linked_FillThenSegmentFlushAsync()
+    public async ValueTask<ulong> Linked_FillThenSegmentFlushAsync()
     {
         FillLinkedWritePath(_linkedWriter);
         await _linkedWriter.WriteToAndResetAsync(_streamSink, CancellationToken.None).ConfigureAwait(false);
+        return _streamSink.Checksum;
     }
 
     [Benchmark(Description = "Linked.Fill+ToArray+SingleFlush")]
-    public async ValueTask Linked_FillThenToArraySingleFlushAsync()
+    public async ValueTask<ulong> Linked_FillThenToArraySingleFlushAsync()
     {
         FillLinkedWritePath(_linkedWriter);
         var contiguous = _linkedWriter.ToArrayAndReset();
         await _streamSink.WriteAsync(contiguous, CancellationToken.None).ConfigureAwait(false);
+        return _streamSink.Checksum;
     }
 
     [Benchmark(Description = "Resizable.Fill+SegmentConsume")]
-    public void Resizable_FillThenSegmentConsume()
+    public ulong Resizable_FillThenSegmentConsume()
     {
         FillResizableWritePath();
         _segmentSink.Consume(_resizableWriter.WrittenMemory);
         _resizableWriter.Reset();
+        return _segmentSink.Checksum;
     }
 
     [Benchmark(Description = "Linked.Fill+SegmentConsume")]
-    public void Linked_FillThenSegmentConsume()
+    public ulong Linked_FillThenSegmentConsume()
     {
         FillLinkedWritePath(_linkedWriter);
         foreach (var segment in _linkedWriter)
@@ -81,6 +100,18 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
             _segmentSink.Consume(segment);
         }
         _linkedWriter.Reset();
+        return _segmentSink.Checksum;
+    }
+
+    private static ulong ComputeChecksum(ReadOnlySpan<byte> source)
+    {
+        ulong checksum = ChecksumOffset;
+        foreach (byte value in source)
+        {
+            checksum = unchecked((checksum ^ value) * ChecksumPrime);
+        }
+
+        return checksum;
     }
 
     private void FillResizableWritePath()
@@ -105,9 +136,15 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
     {
         private long _bytesWritten;
         private int _writeCalls;
+        private int _minWriteBytes = int.MaxValue;
+        private int _maxWriteBytes;
+        private ulong _checksum = ChecksumOffset;
 
         public long BytesWritten => _bytesWritten;
         public int WriteCalls => _writeCalls;
+        public int MinWriteBytes => _writeCalls == 0 ? 0 : _minWriteBytes;
+        public int MaxWriteBytes => _maxWriteBytes;
+        public ulong Checksum => _checksum;
 
         public override bool CanRead => false;
         public override bool CanSeek => false;
@@ -123,6 +160,9 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
         {
             _bytesWritten = 0;
             _writeCalls = 0;
+            _minWriteBytes = int.MaxValue;
+            _maxWriteBytes = 0;
+            _checksum = ChecksumOffset;
         }
 
         public override void Flush()
@@ -135,28 +175,38 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
 
         public override void Write(byte[] buffer, int offset, int count)
         {
-            _bytesWritten += count;
-            _writeCalls++;
+            Record(buffer.AsSpan(offset, count));
         }
 
         public override void Write(ReadOnlySpan<byte> buffer)
         {
-            _bytesWritten += buffer.Length;
-            _writeCalls++;
+            Record(buffer);
         }
 
         public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
-            _bytesWritten += count;
-            _writeCalls++;
+            cancellationToken.ThrowIfCancellationRequested();
+            Record(buffer.AsSpan(offset, count));
             return Task.CompletedTask;
         }
 
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            Record(buffer.Span);
+            return ValueTask.CompletedTask;
+        }
+
+        private void Record(ReadOnlySpan<byte> buffer)
+        {
             _bytesWritten += buffer.Length;
             _writeCalls++;
-            return ValueTask.CompletedTask;
+            _minWriteBytes = Math.Min(_minWriteBytes, buffer.Length);
+            _maxWriteBytes = Math.Max(_maxWriteBytes, buffer.Length);
+            foreach (byte value in buffer)
+            {
+                _checksum = unchecked((_checksum ^ value) * ChecksumPrime);
+            }
         }
     }
 
@@ -164,21 +214,25 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
     {
         private long _bytesConsumed;
         private int _segmentsConsumed;
-        private uint _checksum;
+        private int _minSegmentBytes = int.MaxValue;
+        private int _maxSegmentBytes;
+        private ulong _checksum = ChecksumOffset;
 
         public long BytesConsumed => _bytesConsumed;
         public int SegmentsConsumed => _segmentsConsumed;
-        public uint Checksum => _checksum;
+        public int MinSegmentBytes => _segmentsConsumed == 0 ? 0 : _minSegmentBytes;
+        public int MaxSegmentBytes => _maxSegmentBytes;
+        public ulong Checksum => _checksum;
 
         public void Consume(ReadOnlyMemory<byte> segment)
         {
             _bytesConsumed += segment.Length;
             _segmentsConsumed++;
-
-            if (!segment.IsEmpty)
+            _minSegmentBytes = Math.Min(_minSegmentBytes, segment.Length);
+            _maxSegmentBytes = Math.Max(_maxSegmentBytes, segment.Length);
+            foreach (byte value in segment.Span)
             {
-                var span = segment.Span;
-                _checksum = (_checksum << 5) ^ (_checksum >> 27) ^ span[0] ^ span[^1];
+                _checksum = unchecked((_checksum ^ value) * ChecksumPrime);
             }
         }
 
@@ -186,7 +240,9 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
         {
             _bytesConsumed = 0;
             _segmentsConsumed = 0;
-            _checksum = 0;
+            _minSegmentBytes = int.MaxValue;
+            _maxSegmentBytes = 0;
+            _checksum = ChecksumOffset;
         }
     }
 }

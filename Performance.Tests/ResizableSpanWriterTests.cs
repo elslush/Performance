@@ -13,6 +13,46 @@ namespace Performance.Tests;
 
 public sealed class ResizableSpanWriterTests
 {
+    // ---------- Interface assignability contract for the generic writer ----------
+
+    /// <summary>
+    /// ResizableSpanWriter&lt;T&gt; must be assignable to IBufferWriter&lt;T&gt; and
+    /// IMemoryOwner&lt;T&gt; for both a value T (int) and a reference T (string). This pins the generic
+    /// type's public contract explicitly, verifying both compile-time implementation and runtime
+    /// type identity across the value/reference T divide.
+    /// </summary>
+    [Fact]
+    public void ResizableSpanWriter_IsAssignableTo_IBufferWriter_IMemoryOwner()
+    {
+        // Compile-time assignability for a value T (fails to build if an interface is dropped).
+        using var valueWriter = new ResizableSpanWriter<int>();
+        IBufferWriter<int> asBufferWriterValue = valueWriter;
+        IMemoryOwner<int> asMemoryOwnerValue = valueWriter;
+
+        Assert.NotNull(asBufferWriterValue);
+        Assert.NotNull(asMemoryOwnerValue);
+
+        // Compile-time assignability for a reference T.
+        using var refWriter = new ResizableSpanWriter<string>();
+        IBufferWriter<string> asBufferWriterRef = refWriter;
+        IMemoryOwner<string> asMemoryOwnerRef = refWriter;
+
+        Assert.NotNull(asBufferWriterRef);
+        Assert.NotNull(asMemoryOwnerRef);
+
+        // Runtime assignability of the concrete generic type to each contract (value T).
+        Assert.True(typeof(IBufferWriter<int>).IsAssignableFrom(typeof(ResizableSpanWriter<int>)));
+        Assert.True(typeof(IMemoryOwner<int>).IsAssignableFrom(typeof(ResizableSpanWriter<int>)));
+        Assert.IsAssignableFrom<IBufferWriter<int>>(valueWriter);
+        Assert.IsAssignableFrom<IMemoryOwner<int>>(valueWriter);
+
+        // Runtime assignability of the concrete generic type to each contract (reference T).
+        Assert.True(typeof(IBufferWriter<string>).IsAssignableFrom(typeof(ResizableSpanWriter<string>)));
+        Assert.True(typeof(IMemoryOwner<string>).IsAssignableFrom(typeof(ResizableSpanWriter<string>)));
+        Assert.IsAssignableFrom<IBufferWriter<string>>(refWriter);
+        Assert.IsAssignableFrom<IMemoryOwner<string>>(refWriter);
+    }
+
     // ---------- Basic write APIs ----------
 
     [Fact]
@@ -2007,9 +2047,43 @@ public sealed partial class ResizableSpanWriterTests_Dispose
         w.Reset();
 
         Assert.Equal(0, w.WrittenSpan.Length);
+
+        // MUTATION-PROOF: inspect the backing array slots directly BEFORE any
+        // re-write. Reset() must have called Array.Clear over the reference-typed slots,
+        // so the previously-written references must now be null. This assertion FAILS if
+        // Array.Clear(_array, 0, _index) is removed from Reset().
+        // IMemoryOwner<T>.Memory exposes the full backing array (not just WrittenMemory).
+        var backing = ((IMemoryOwner<string>)w).Memory.Span;
+        Assert.Null(backing[0]);
+        Assert.Null(backing[1]);
+
         // After reset, write new data to verify no stale references
         w.Write("fresh");
         Assert.Equal(new[] { "fresh" }, w.WrittenSpan.ToArray());
+        w.Dispose();
+    }
+
+    [Fact]
+    public void Reset_ValueType_DoesNotClearWrittenSlots()
+    {
+        // SYMMETRIC to the reference-T case: for a value-type T the clear path in
+        // Reset() is skipped (RuntimeHelpers.IsReferenceOrContainsReferences<int>() is false),
+        // so Array.Clear is NOT called. The previously-written slots must therefore still hold
+        // their old values after Reset(). This proves the clear is scoped to reference-T only.
+        var pool = new TrackingArrayPool<int>();
+        var w = new ResizableSpanWriter<int>(pool, initialCapacity: 4);
+        w.Write(11);
+        w.Write(22);
+
+        w.Reset();
+
+        Assert.Equal(0, w.WrittenSpan.Length);
+
+        // Inspect the backing slots directly: they must be unchanged (Array.Clear NOT called).
+        var backing = ((IMemoryOwner<int>)w).Memory.Span;
+        Assert.Equal(11, backing[0]);
+        Assert.Equal(22, backing[1]);
+
         w.Dispose();
     }
 
@@ -2033,6 +2107,74 @@ public sealed partial class ResizableSpanWriterTests_Dispose
         w.Dispose();
 
         Assert.False(pool.LastClearArray);
+    }
+
+    // -------- Clear-if-references on the GROW return path --------
+    // The four Dispose_* tests above cover only the dispose return. The writer promises the
+    // clearArray == IsReferenceOrContainsReferences<T>() guarantee on EVERY pool return —
+    // "on grow AND on dispose". These tests exercise the grow-path Return specifically by
+    // recording EVERY clearArray value (RecordingArrayPool.ClearFlags) and asserting the
+    // flag observed on the FIRST return (the grow return, which happens before dispose).
+    // A mutation forcing the grow-path Return to clearArray:false makes the reference-T
+    // case below FAIL (Assert.True on ClearFlags[0]); the value-T case pins the false side.
+
+    [Fact]
+    public void Grow_ReferenceType_PassesClearArrayTrue_OnPoolReturn()
+    {
+        // Arrange: reference T (string). Small capacity forces at least one grow, which
+        // returns the OLD backing array to the pool with clearArray == true.
+        var pool = new RecordingArrayPool<string>();
+        var w = new ResizableSpanWriter<string>(pool, initialCapacity: 2);
+
+        // Act: write past capacity to force a grow (old array returned during Grow()).
+        w.Write(["a", "b"]);   // fills initial capacity of 2
+        w.Write(["c", "d"]);   // triggers Grow(): old length-2 array returned to pool
+
+        // Assert: a grow-return happened, and its recorded clearArray flag is true.
+        Assert.NotEmpty(pool.ClearFlags);
+        Assert.True(pool.ClearFlags[0]); // the grow return, observed before any dispose
+
+        w.Dispose();
+    }
+
+    [Fact]
+    public void Grow_ValueType_PassesClearArrayFalse_OnPoolReturn()
+    {
+        // Arrange: value T (int). SYMMETRIC to the reference-T grow case: the clear must be
+        // skipped for a pure value type, so the grow return must record clearArray == false.
+        var pool = new RecordingArrayPool<int>();
+        var w = new ResizableSpanWriter<int>(pool, initialCapacity: 2);
+
+        // Act: force a grow (old array returned during Grow()).
+        w.Write([1, 2]);
+        w.Write([3, 4]);
+
+        // Assert: a grow-return happened, and its recorded clearArray flag is false.
+        Assert.NotEmpty(pool.ClearFlags);
+        Assert.False(pool.ClearFlags[0]); // the grow return, observed before any dispose
+
+        w.Dispose();
+    }
+
+    /// <summary>
+    /// Recording pool that captures the clearArray flag of EVERY non-empty Return call in order,
+    /// so a grow-path return can be asserted independently of the later dispose return.
+    /// </summary>
+    private sealed class RecordingArrayPool<T> : ArrayPool<T>
+    {
+        public List<bool> ClearFlags { get; } = new();
+
+        public override T[] Rent(int minimumLength) => new T[Math.Max(1, minimumLength)];
+
+        public override void Return(T[] array, bool clearArray = false)
+        {
+            if (array is null || array.Length == 0)
+                return;
+
+            ClearFlags.Add(clearArray);
+            if (clearArray)
+                Array.Clear(array, 0, array.Length);
+        }
     }
 
     // -------- WrittenMemory property --------
