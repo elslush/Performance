@@ -25,4 +25,8 @@
     <Using Include="Xunit" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Performance.Tests\AllocationAssert.cs" Link="Allocation\AllocationAssert.cs" />
+  </ItemGroup>
+
 </Project>

@@ -40,15 +40,10 @@ public sealed class WhitespaceSplitEnumeratorTests
         const string input = " \talpha\r\n\f\vbeta\u00A0\u2003gamma\u3000delta ";
         const int iterations = 10_000;
 
-        // Match the span-split allocation test: warm both optimized helpers before measuring,
-        // so tiered compilation/OSR cannot add runtime allocations inside the hot-path window.
-        for (int warmup = 0; warmup < 3; warmup++)
-            MeasureAllocationDelta(input, 2_000, out _);
-
-        long allocatedBytes = MeasureAllocationDelta(input, iterations, out long checksum);
+        long checksum = 0;
+        AllocationAssert.AllocatesNothing(() => checksum = ConsumeWithoutMaterializingTokens(input, iterations));
 
         Assert.Equal(19L * iterations, checksum);
-        Assert.Equal(0, allocatedBytes);
     }
 
     [Fact]
@@ -154,6 +149,90 @@ public sealed class WhitespaceSplitEnumeratorTests
         EqualSeq(expected, actual);
     }
 
+    [Fact]
+    public void Every_Char_Splits_Exactly_When_It_Is_Whitespace()
+    {
+        for (int c = 0; c <= char.MaxValue; c++)
+        {
+            // Texts shorter than a vector are read one character at a time, longer ones are not.
+            var shortText = $"a{(char)c}b";
+            var longText = $"a{(char)c}b and a good many characters more";
+            EqualSeq(ReferenceSplit(shortText), Tokens(shortText));
+            EqualSeq(ReferenceSplit(longText), Tokens(longText));
+        }
+    }
+
+    /// <summary>
+    /// The text is read 64 characters at a time, so tokens and gaps that touch the edge of a block, and
+    /// every possible length of the last block, need their own check.
+    /// </summary>
+    [Theory]
+    [InlineData('a', ' ')]
+    [InlineData(' ', 'a')]
+    [InlineData('a', '\u3000')]
+    [InlineData('\u3000', '\u65E5')]
+    public void Every_Length_And_Position_Around_Block_Edges(char fill, char odd)
+    {
+        for (int length = 1; length <= 150; length++)
+        {
+            for (int position = 0; position < length; position++)
+            {
+                var text = new string(fill, length).ToCharArray();
+                text[position] = odd;
+                var input = new string(text);
+                EqualSeq(ReferenceSplit(input), Tokens(input));
+            }
+        }
+    }
+
+    [Fact]
+    public void Slice_Is_Split_Without_Looking_At_Its_Surroundings()
+    {
+        var text = string.Concat(Enumerable.Repeat("ab c\u3000", 60));
+        for (int start = 0; start < 70; start++)
+        {
+            for (int length = 0; length <= 140; length++)
+            {
+                var tokens = new List<string>();
+                foreach (var token in new WhitespaceSplitEnumerator(text.AsSpan(start, length))) tokens.Add(token.ToString());
+                EqualSeq(ReferenceSplit(text.Substring(start, length)), tokens);
+            }
+        }
+    }
+
+    [Fact]
+    public void Fuzz_Equals_Reference_Splitter_On_NonAscii_Words()
+    {
+        const string pieces = "ab \t\n\u00A0\u2003\u3000\u0085\u00E9\u65E5\u672C\uD83D\uDE00";
+        var rng = new Random(6789);
+        for (int round = 0; round < 2_000; round++)
+        {
+            var input = new string(rng.GetItems<char>(pieces, rng.Next(300)));
+            EqualSeq(ReferenceSplit(input), Tokens(input));
+        }
+    }
+
+    /// <summary>
+    /// The splitter used to search the whole rest of the text once per token when no ASCII whitespace was
+    /// left. On this input that takes most of a minute instead of milliseconds, so the limit is far from both.
+    /// </summary>
+    [Fact]
+    public void UnicodeOnly_Whitespace_Takes_Linear_Time()
+    {
+        const int wordCount = 800_000;
+        var input = string.Concat(Enumerable.Repeat("abcd\u3000", wordCount));
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        int count = 0;
+        foreach (var token in new WhitespaceSplitEnumerator(input))
+        {
+            count++;
+            if (clock.Elapsed > TimeSpan.FromSeconds(10)) break;
+        }
+
+        Assert.Equal(wordCount, count);
+    }
+
     // ----------------- Helpers -----------------
 
     private static List<string> Tokens(string s)
@@ -162,14 +241,6 @@ public sealed class WhitespaceSplitEnumeratorTests
         foreach (var tok in new WhitespaceSplitEnumerator(s.AsSpan()))
             list.Add(tok.ToString());
         return list;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.NoInlining)]
-    private static long MeasureAllocationDelta(string input, int iterations, out long checksum)
-    {
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        checksum = ConsumeWithoutMaterializingTokens(input, iterations);
-        return GC.GetAllocatedBytesForCurrentThread() - before;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.NoInlining)]

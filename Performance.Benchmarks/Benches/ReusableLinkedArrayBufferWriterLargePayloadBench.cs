@@ -35,6 +35,12 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
     internal ulong SegmentChecksum => _segmentSink.Checksum;
     internal ulong SourceChecksum => ComputeChecksum(_source);
 
+    /// <summary>
+    /// Set by the tests to check every byte that arrives. Off when timing: the checksum takes far longer
+    /// than the writers do, so it would hide them.
+    /// </summary>
+    internal bool VerifyContent { get; set; }
+
     [GlobalSetup]
     public void GlobalSetup()
     {
@@ -43,11 +49,13 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
 
         _resizableWriter = new();
         _linkedWriter = new(useFirstBuffer: false, pinned: false);
-        _streamSink = new CountingWriteStream();
-        _segmentSink = new CountingSegmentConsumer();
+        _streamSink = new CountingWriteStream { VerifyContent = VerifyContent };
+        _segmentSink = new CountingSegmentConsumer { VerifyContent = VerifyContent };
     }
 
-    [IterationCleanup]
+    // Not an iteration cleanup: that would limit BenchmarkDotNet to one call per iteration, which is too
+    // short to time. Each benchmark resets what it uses instead.
+    [GlobalCleanup]
     public void Cleanup()
     {
         _resizableWriter.Reset();
@@ -59,6 +67,7 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
     [Benchmark(Baseline = true, Description = "Resizable.Fill+SingleFlush")]
     public async ValueTask<ulong> Resizable_FillThenSingleFlushAsync()
     {
+        _streamSink.Reset();
         FillResizableWritePath();
         await _streamSink.WriteAsync(_resizableWriter.WrittenMemory, CancellationToken.None).ConfigureAwait(false);
         _resizableWriter.Reset();
@@ -68,6 +77,7 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
     [Benchmark(Description = "Linked.Fill+SegmentFlush")]
     public async ValueTask<ulong> Linked_FillThenSegmentFlushAsync()
     {
+        _streamSink.Reset();
         FillLinkedWritePath(_linkedWriter);
         await _linkedWriter.WriteToAndResetAsync(_streamSink, CancellationToken.None).ConfigureAwait(false);
         return _streamSink.Checksum;
@@ -76,6 +86,7 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
     [Benchmark(Description = "Linked.Fill+ToArray+SingleFlush")]
     public async ValueTask<ulong> Linked_FillThenToArraySingleFlushAsync()
     {
+        _streamSink.Reset();
         FillLinkedWritePath(_linkedWriter);
         var contiguous = _linkedWriter.ToArrayAndReset();
         await _streamSink.WriteAsync(contiguous, CancellationToken.None).ConfigureAwait(false);
@@ -85,6 +96,7 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
     [Benchmark(Description = "Resizable.Fill+SegmentConsume")]
     public ulong Resizable_FillThenSegmentConsume()
     {
+        _segmentSink.Reset();
         FillResizableWritePath();
         _segmentSink.Consume(_resizableWriter.WrittenMemory);
         _resizableWriter.Reset();
@@ -94,6 +106,7 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
     [Benchmark(Description = "Linked.Fill+SegmentConsume")]
     public ulong Linked_FillThenSegmentConsume()
     {
+        _segmentSink.Reset();
         FillLinkedWritePath(_linkedWriter);
         foreach (var segment in _linkedWriter)
         {
@@ -134,6 +147,8 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
 
     private sealed class CountingWriteStream : Stream
     {
+        public bool VerifyContent { get; init; }
+
         private long _bytesWritten;
         private int _writeCalls;
         private int _minWriteBytes = int.MaxValue;
@@ -203,6 +218,7 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
             _writeCalls++;
             _minWriteBytes = Math.Min(_minWriteBytes, buffer.Length);
             _maxWriteBytes = Math.Max(_maxWriteBytes, buffer.Length);
+            if (!VerifyContent) return;
             foreach (byte value in buffer)
             {
                 _checksum = unchecked((_checksum ^ value) * ChecksumPrime);
@@ -212,6 +228,8 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
 
     private sealed class CountingSegmentConsumer
     {
+        public bool VerifyContent { get; init; }
+
         private long _bytesConsumed;
         private int _segmentsConsumed;
         private int _minSegmentBytes = int.MaxValue;
@@ -230,6 +248,7 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBench
             _segmentsConsumed++;
             _minSegmentBytes = Math.Min(_minSegmentBytes, segment.Length);
             _maxSegmentBytes = Math.Max(_maxSegmentBytes, segment.Length);
+            if (!VerifyContent) return;
             foreach (byte value in segment.Span)
             {
                 _checksum = unchecked((_checksum ^ value) * ChecksumPrime);

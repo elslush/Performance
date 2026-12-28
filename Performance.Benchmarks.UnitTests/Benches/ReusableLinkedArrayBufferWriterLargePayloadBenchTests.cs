@@ -225,7 +225,8 @@ public class ReusableLinkedArrayBufferWriterLargePayloadBenchTests
         var bench = new ReusableLinkedArrayBufferWriterLargePayloadBench
         {
             TotalBytes = totalBytes,
-            ChunkSize = chunkSize
+            ChunkSize = chunkSize,
+            VerifyContent = true
         };
         bench.GlobalSetup();
         return bench;

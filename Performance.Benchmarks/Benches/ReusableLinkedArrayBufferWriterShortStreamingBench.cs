@@ -29,6 +29,12 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
     internal ulong Checksum => _sink.Checksum;
     internal ulong SourceChecksum => ComputeChecksum(_source);
 
+    /// <summary>
+    /// Set by the tests to check every byte that arrives. Off when timing: the checksum takes far longer
+    /// than the writers do, so it would hide them.
+    /// </summary>
+    internal bool VerifyContent { get; set; }
+
     [GlobalSetup]
     public void GlobalSetup()
     {
@@ -38,10 +44,12 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
         _resizableWriter = new();
         _linkedWriter = new(useFirstBuffer: false, pinned: false);
         _linkedFirstWriter = new(useFirstBuffer: true, pinned: false);
-        _sink = new CountingWriteStream();
+        _sink = new CountingWriteStream { VerifyContent = VerifyContent };
     }
 
-    [IterationCleanup]
+    // Not an iteration cleanup: that would limit BenchmarkDotNet to one call per iteration, which is too
+    // short to time. Each benchmark resets what it uses instead.
+    [GlobalCleanup]
     public void Cleanup()
     {
         _resizableWriter.Reset();
@@ -53,6 +61,7 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
     [Benchmark(Baseline = true, Description = "Resizable.Write+FlushAsync")]
     public async ValueTask<ulong> Resizable_WriteThenFlushAsync()
     {
+        _sink.Reset();
         FillResizableWritePath();
         await _sink.WriteAsync(_resizableWriter.WrittenMemory, CancellationToken.None).ConfigureAwait(false);
         _resizableWriter.Reset();
@@ -62,6 +71,7 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
     [Benchmark(Description = "Linked.Write+WriteToResetAsync")]
     public async ValueTask<ulong> Linked_WriteThenFlushAsync()
     {
+        _sink.Reset();
         FillLinkedWritePath(_linkedWriter);
         await _linkedWriter.WriteToAndResetAsync(_sink, CancellationToken.None).ConfigureAwait(false);
         return _sink.Checksum;
@@ -70,6 +80,7 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
     [Benchmark(Description = "Linked.GetSpan+WriteToResetAsync")]
     public async ValueTask<ulong> Linked_SpanThenFlushAsync()
     {
+        _sink.Reset();
         FillLinkedSpanAdvancePath(_linkedWriter);
         await _linkedWriter.WriteToAndResetAsync(_sink, CancellationToken.None).ConfigureAwait(false);
         return _sink.Checksum;
@@ -78,6 +89,7 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
     [Benchmark(Description = "LinkedFirst.Write+WriteToResetAsync")]
     public async ValueTask<ulong> LinkedFirst_WriteThenFlushAsync()
     {
+        _sink.Reset();
         FillLinkedWritePath(_linkedFirstWriter);
         await _linkedFirstWriter.WriteToAndResetAsync(_sink, CancellationToken.None).ConfigureAwait(false);
         return _sink.Checksum;
@@ -86,6 +98,7 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
     [Benchmark(Description = "LinkedPool.Rent+Write+Flush+Return")]
     public async ValueTask<ulong> LinkedPool_WriteThenFlushAsync()
     {
+        _sink.Reset();
         var writer = ReusableLinkedArrayBufferWriterPool.Rent();
         FillLinkedWritePath(writer);
         await writer.WriteToAndResetAsync(_sink, CancellationToken.None).ConfigureAwait(false);
@@ -96,6 +109,7 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
     [Benchmark(Description = "LinkedPool.Rent+Span+Flush+Return")]
     public async ValueTask<ulong> LinkedPool_SpanThenFlushAsync()
     {
+        _sink.Reset();
         var writer = ReusableLinkedArrayBufferWriterPool.Rent();
         FillLinkedSpanAdvancePath(writer);
         await writer.WriteToAndResetAsync(_sink, CancellationToken.None).ConfigureAwait(false);
@@ -145,6 +159,8 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
 
     private sealed class CountingWriteStream : Stream
     {
+        public bool VerifyContent { get; init; }
+
         private long _bytesWritten;
         private int _writeCalls;
         private int _maxWriteBytes;
@@ -210,6 +226,7 @@ public class ReusableLinkedArrayBufferWriterShortStreamingBench
             _bytesWritten += buffer.Length;
             _writeCalls++;
             _maxWriteBytes = Math.Max(_maxWriteBytes, buffer.Length);
+            if (!VerifyContent) return;
             foreach (byte value in buffer)
             {
                 _checksum = unchecked((_checksum ^ value) * ChecksumPrime);

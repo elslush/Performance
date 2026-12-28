@@ -18,6 +18,19 @@ namespace Performance.Tests;
 
 public sealed class ResizableByteWriterTests
 {
+    [Fact]
+    public void Writer_Without_Capacity_Starts_With_Room_For_256()
+    {
+        var pool = new TrackingArrayPool();
+        using var writer = new ResizableByteWriter(pool);
+        Assert.Equal(0, pool.RentedCount); // nothing until the first write
+
+        for (int i = 0; i < 256; i++) writer.Write(new byte[] { (byte)i });
+
+        Assert.Equal(1, pool.RentedCount);
+        Assert.Equal(256, writer.WrittenSpan.Length);
+    }
+
     // -------- Interface assignability contract --------
 
     /// <summary>
@@ -2126,20 +2139,132 @@ public sealed class ResizableByteWriterTests
     }
 
     /// <summary>
-    /// Tests that GetMemory with explicit zero sizeHint defaults to 8.
-    /// Verifies the DefaultSizeHint constant behavior.
+    /// Tests that asking for a buffer without a size offers all the free space, and at least 8 bytes.
     /// </summary>
     [Fact]
-    public void GetMemory_ExplicitZeroSizeHint_DefaultsToEight()
+    public void ZeroSizeHint_OffersAllFreeSpace()
     {
-        // Arrange
+        using var writer = new ResizableByteWriter(new TrackingArrayPool(), initialCapacity: 4096);
+        writer.Write(new byte[96]);
+
+        Assert.Equal(4000, writer.GetSpan().Length);
+        Assert.Equal(4000, writer.GetMemory(sizeHint: 0).Length);
+
+        writer.Advance(4000); // the whole reservation can be used
+        Assert.Equal(4096, writer.Length);
+
+        Assert.True(writer.GetSpan().Length >= 8); // full, so it grows
+    }
+
+    /// <summary>
+    /// Tests that a rejected size leaves nothing reserved.
+    /// </summary>
+    [Fact]
+    public void NegativeSizeHint_Throws_EvenWithFreeSpace()
+    {
+        using var writer = new ResizableByteWriter(initialCapacity: 64);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => writer.GetSpan(-1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => writer.GetMemory(-1));
+        Assert.Throws<InvalidOperationException>(() => writer.Advance(1));
+    }
+
+    /// <summary>
+    /// Tests that a writer can append its own contents when that makes it grow. The pool overwrites
+    /// returned arrays, as another renter could, so reading one after its return shows up.
+    /// </summary>
+    [Fact]
+    public void Write_OwnWrittenSpan_WhileGrowing_KeepsTheData()
+    {
+        using var writer = new ResizableByteWriter(new OverwritingArrayPool(), initialCapacity: 4);
+        writer.Write([1, 2, 3, 4]);
+
+        writer.Write(writer.WrittenSpan);
+
+        Assert.Equal(new byte[] { 1, 2, 3, 4, 1, 2, 3, 4 }, writer.WrittenSpan.ToArray());
+    }
+
+    /// <summary>
+    /// Tests that needing more than 1 GiB asks for the longest array .NET allows, not for a negative length.
+    /// The pool only records the request, so nothing that large is allocated.
+    /// </summary>
+    [Fact]
+    public void GetSpan_BeyondOneGiB_RequestsTheLongestArray()
+    {
+        var pool = new RefusingArrayPool();
+        using var writer = new ResizableByteWriter(pool);
+
+        Assert.Throws<InsufficientMemoryException>(() => writer.GetSpan((1 << 30) + 1));
+
+        Assert.Equal(Array.MaxLength, pool.RequestedLength);
+    }
+
+    /// <summary>
+    /// Tests that async writes finish before returning, through either overload.
+    /// </summary>
+    [Fact]
+    public void WriteAsync_CompletesSynchronously()
+    {
         using var writer = new ResizableByteWriter();
 
-        // Act
-        var memory = writer.GetMemory(sizeHint: 0);
+        var fromArray = writer.WriteAsync([9, 1, 2, 9], 1, 2, TestContext.Current.CancellationToken);
+        var fromMemory = writer.WriteAsync(new byte[] { 3, 4 }.AsMemory(), TestContext.Current.CancellationToken);
 
-        // Assert
-        Assert.Equal(8, memory.Length);
+        Assert.True(fromArray.IsCompletedSuccessfully);
+        Assert.True(fromMemory.IsCompletedSuccessfully);
+        Assert.Equal(new byte[] { 1, 2, 3, 4 }, writer.WrittenSpan.ToArray());
+    }
+
+    /// <summary>
+    /// Tests that a cancelled token stops an async write before it adds anything.
+    /// </summary>
+    [Fact]
+    public async Task WriteAsync_WithCancelledToken_WritesNothing()
+    {
+        using var writer = new ResizableByteWriter();
+        var cancelled = new CancellationToken(canceled: true);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => writer.WriteAsync([1], 0, 1, cancelled));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => writer.WriteAsync(new byte[] { 1 }.AsMemory(), cancelled).AsTask());
+
+        Assert.Equal(0, writer.Length);
+    }
+
+    /// <summary>
+    /// Tests that a failed async write reports through its task rather than throwing at the call.
+    /// </summary>
+    [Fact]
+    public async Task WriteAsync_AfterDispose_FailsTheTask()
+    {
+        var writer = new ResizableByteWriter();
+        writer.Dispose();
+
+        var fromArray = writer.WriteAsync([1], 0, 1, CancellationToken.None);
+        var fromMemory = writer.WriteAsync(new byte[] { 1 }.AsMemory(), CancellationToken.None).AsTask();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => fromArray);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => fromMemory);
+    }
+
+    private sealed class OverwritingArrayPool : ArrayPool<byte>
+    {
+        public override byte[] Rent(int minimumLength) => new byte[minimumLength];
+
+        public override void Return(byte[] array, bool clearArray = false) => Array.Fill(array, (byte)0xEE);
+    }
+
+    private sealed class RefusingArrayPool : ArrayPool<byte>
+    {
+        public int RequestedLength { get; private set; }
+
+        public override byte[] Rent(int minimumLength)
+        {
+            RequestedLength = minimumLength;
+            throw new InsufficientMemoryException();
+        }
+
+        public override void Return(byte[] array, bool clearArray = false) { }
     }
 
     /// <summary>

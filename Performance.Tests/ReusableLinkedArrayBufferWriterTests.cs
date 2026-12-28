@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -512,6 +513,61 @@ public sealed class ReusableLinkedArrayBufferWriterTests
         Assert.Same(writer, reused);
         Assert.Equal(0, reused.TotalWritten);
         Assert.Empty(reused.WrittenSpan.ToArray());
+    }
+
+    [Fact]
+    public void Pool_SecondReturn_Throws_AndKeepsOneEntry()
+    {
+        var writer = ReusableLinkedArrayBufferWriterPool.Rent();
+        ReusableLinkedArrayBufferWriterPool.Return(writer);
+
+        Assert.Throws<InvalidOperationException>(() => ReusableLinkedArrayBufferWriterPool.Return(writer));
+
+        var pooled = DrainPoolInFifoOrder();
+        Assert.Single(pooled, candidate => ReferenceEquals(candidate, writer));
+        RestorePoolInFifoOrder(pooled); // a rented writer can be returned again
+    }
+
+    /// <summary>
+    /// Past 2 GiB the size no longer fits the int properties. The count is set directly, because writing
+    /// that much would need more memory than a test should take.
+    /// </summary>
+    [Fact]
+    public async Task BeyondTwoGiB_SizeThrows_ButTheDataIsStillSent()
+    {
+        var writer = new ReusableLinkedArrayBufferWriter(useFirstBuffer: false, pinned: false);
+        writer.Write(new byte[] { 1, 2 });
+        TotalWrittenField(writer) = uint.MaxValue; // one more byte would wrap a 32-bit count to 0
+        writer.WriteByte(3);
+
+        Assert.Throws<OverflowException>(() => writer.TotalWritten);
+        Assert.Throws<OverflowException>(() => writer.WrittenCount);
+        Assert.Throws<OverflowException>(() => writer.ToArray());
+
+        var stream = new SegmentRecordingStream();
+        await writer.WriteToAndResetAsync(stream, TestContext.Current.CancellationToken);
+
+        AssertRecordedBytes([1, 2, 3], stream.Writes);
+        AssertWriterIsEmptyAndReusable(writer);
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "totalWritten")]
+    private static extern ref long TotalWrittenField(ReusableLinkedArrayBufferWriter writer);
+
+    [Fact]
+    public async Task WriteToAndResetAsync_SkipsEmptyPieces()
+    {
+        // The write is too large for the first buffer, which stays empty.
+        var writer = new ReusableLinkedArrayBufferWriter(useFirstBuffer: true, pinned: false);
+        writer.GetSpan(300_000).Fill(7);
+        writer.Advance(300_000);
+        // The reservation is too large for the rest of that segment, and is never advanced.
+        _ = writer.GetSpan(5_000_000);
+
+        var stream = new SegmentRecordingStream();
+        await writer.WriteToAndResetAsync(stream, TestContext.Current.CancellationToken);
+
+        Assert.Equal(300_000, Assert.Single(stream.Writes).Length);
     }
 
     [Fact]
