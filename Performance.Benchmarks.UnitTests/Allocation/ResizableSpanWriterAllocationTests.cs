@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 
 using Performance.Buffers;
+using Performance.Tests;
 using Xunit;
 
 namespace Performance.Benchmarks.Benches.UnitTests.Allocation;
@@ -60,9 +61,7 @@ public class ResizableSpanWriterAllocationTests
     }
 
     /// <summary>
-    /// Measures steady-state managed allocation of the no-growth reuse loop using
-    /// <see cref="GC.GetAllocatedBytesForCurrentThread"/> around a WARMED loop.
-    /// Verifies the "0 bytes" target for the reuse loop.
+    /// Checks that a warmed reuse loop that does not grow allocates nothing.
     /// </summary>
     [Fact]
     public void WarmReuseLoop_AllocatesZeroBytesPerIteration()
@@ -78,20 +77,15 @@ public class ResizableSpanWriterAllocationTests
             writer.Reset();
         }
 
-        const int iterations = 1_000_000;
-
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < iterations; i++)
+        // The buffer is kept across Reset, so nothing needs allocating. A single allocation per iteration would
+        // add up to at least 24 MB.
+        AllocationAssert.AllocatesNothing(() =>
         {
-            writer.Write(payload);
-            writer.Reset();
-        }
-        long after = GC.GetAllocatedBytesForCurrentThread();
-
-        long totalBytes = after - before;
-        double bytesPerIteration = (double)totalBytes / iterations;
-
-        Assert.Equal(0, totalBytes);
-        Assert.Equal(0d, bytesPerIteration);
+            for (int i = 0; i < 1_000_000; i++)
+            {
+                writer.Write(payload);
+                writer.Reset();
+            }
+        });
     }
 }

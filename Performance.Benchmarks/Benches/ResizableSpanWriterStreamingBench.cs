@@ -9,8 +9,6 @@ namespace Performance.Benchmarks.Benches;
 [HideColumns("Error", "StdDev", "Median")]
 public class ResizableSpanWriterStreamingBench
 {
-    private const int SteadyStateWarmupIterations = 256;
-
     [Params(4_096, 65_536)]
     public int TotalItems;
 
@@ -32,11 +30,11 @@ public class ResizableSpanWriterStreamingBench
 
         _oldWriter = new();
         _newWriter = new();
-
-        WarmupSteadyStatePaths();
     }
 
-    [IterationCleanup]
+    // Not an iteration cleanup: that would limit BenchmarkDotNet to one call per iteration, which is too
+    // short to time. Each benchmark resets what it uses instead.
+    [GlobalCleanup]
     public void Cleanup()
     {
         _oldWriter.Reset();
@@ -45,19 +43,31 @@ public class ResizableSpanWriterStreamingBench
 
     [Benchmark(Baseline = true, Description = "Old.Write(chunked)")]
     public void Old_WriteChunked()
-        => Old_WriteChunkedCore();
+    {
+        _oldWriter.Reset();
+        Old_WriteChunkedCore();
+    }
 
     [Benchmark(Description = "New.Write(chunked)")]
     public void New_WriteChunked()
-        => New_WriteChunkedCore();
+    {
+        _newWriter.Reset();
+        New_WriteChunkedCore();
+    }
 
     [Benchmark(Description = "Old.GetSpan+Advance(chunked)")]
     public void Old_WriteSpanAdvanceChunked()
-        => Old_WriteSpanAdvanceChunkedCore();
+    {
+        _oldWriter.Reset();
+        Old_WriteSpanAdvanceChunkedCore();
+    }
 
     [Benchmark(Description = "New.GetSpan+Advance(chunked)")]
     public void New_WriteSpanAdvanceChunked()
-        => New_WriteSpanAdvanceChunkedCore();
+    {
+        _newWriter.Reset();
+        New_WriteSpanAdvanceChunkedCore();
+    }
 
     private void Old_WriteChunkedCore()
     {
@@ -96,26 +106,6 @@ public class ResizableSpanWriterStreamingBench
             var span = _newWriter.GetSpan(count);
             _source.AsSpan(offset, count).CopyTo(span);
             _newWriter.Advance(count);
-        }
-    }
-
-    private void WarmupSteadyStatePaths()
-    {
-        // BenchmarkDotNet uses InvocationCount=1 when IterationCleanup is present.
-        // Prime tiered JIT for the hot write paths so measurements reflect steady-state throughput.
-        for (int i = 0; i < SteadyStateWarmupIterations; i++)
-        {
-            Old_WriteChunkedCore();
-            _oldWriter.Reset();
-
-            New_WriteChunkedCore();
-            _newWriter.Reset();
-
-            Old_WriteSpanAdvanceChunkedCore();
-            _oldWriter.Reset();
-
-            New_WriteSpanAdvanceChunkedCore();
-            _newWriter.Reset();
         }
     }
 }

@@ -29,7 +29,9 @@ public class ResizableByteWriterStreamingBench
         _newWriter = new();
     }
 
-    [IterationCleanup]
+    // Not an iteration cleanup: that would limit BenchmarkDotNet to one call per iteration, which is too
+    // short to time. Each benchmark resets what it uses instead.
+    [GlobalCleanup]
     public void Cleanup()
     {
         _oldWriter.Reset();
@@ -39,6 +41,7 @@ public class ResizableByteWriterStreamingBench
     [Benchmark(Baseline = true, Description = "Old.Write(chunked)")]
     public void Old_WriteChunked()
     {
+        _oldWriter.Reset();
         for (int offset = 0; offset < _source.Length; offset += ChunkSize)
         {
             int count = Math.Min(ChunkSize, _source.Length - offset);
@@ -49,6 +52,7 @@ public class ResizableByteWriterStreamingBench
     [Benchmark(Description = "New.Write(chunked)")]
     public void New_WriteChunked()
     {
+        _newWriter.Reset();
         for (int offset = 0; offset < _source.Length; offset += ChunkSize)
         {
             int count = Math.Min(ChunkSize, _source.Length - offset);
@@ -59,6 +63,7 @@ public class ResizableByteWriterStreamingBench
     [Benchmark(Description = "Old.GetSpan+Advance(chunked)")]
     public void Old_WriteSpanAdvanceChunked()
     {
+        _oldWriter.Reset();
         for (int offset = 0; offset < _source.Length; offset += ChunkSize)
         {
             int count = Math.Min(ChunkSize, _source.Length - offset);
@@ -71,6 +76,7 @@ public class ResizableByteWriterStreamingBench
     [Benchmark(Description = "New.GetSpan+Advance(chunked)")]
     public void New_WriteSpanAdvanceChunked()
     {
+        _newWriter.Reset();
         for (int offset = 0; offset < _source.Length; offset += ChunkSize)
         {
             int count = Math.Min(ChunkSize, _source.Length - offset);

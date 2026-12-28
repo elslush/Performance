@@ -1,7 +1,6 @@
 ﻿using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics;
-using System.Numerics;
 using System.Runtime.CompilerServices;
 
 namespace Performance.Buffers;
@@ -27,9 +26,20 @@ public sealed class ResizableByteWriter : Stream, IBufferWriter<byte>, IMemoryOw
     /// </summary>
     private readonly ArrayPool<byte> _pool;
     /// <summary>
-    /// Performance optimizations: constant declarations for better JIT optimization
+    /// The least free space offered when a caller asks for a buffer without giving a size.
     /// </summary>
     private const int DefaultSizeHint = 8;
+
+    /// <summary>
+    /// The least room a writer without an initial capacity starts with. Small payloads then fit at once
+    /// instead of growing step by step.
+    /// </summary>
+    private const int FirstCapacity = 256;
+
+    /// <summary>
+    /// The least room to start reading a stream of unknown length with.
+    /// </summary>
+    private const int FirstReadSize = 4096;
 
 
 
@@ -80,6 +90,43 @@ public sealed class ResizableByteWriter : Stream, IBufferWriter<byte>, IMemoryOw
     public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
 
     /// <inheritdoc />
+    /// <remarks>
+    /// Writing here only copies memory, so it finishes before returning. The base class would queue
+    /// each write to the thread pool instead.
+    /// </remarks>
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested) return Task.FromCanceled(cancellationToken);
+
+        try
+        {
+            Write(buffer, offset, count);
+            return Task.CompletedTask;
+        }
+        catch (Exception exception)
+        {
+            return Task.FromException(exception);
+        }
+    }
+
+    /// <inheritdoc />
+    /// <remarks>Finishes before returning, like the array overload.</remarks>
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested) return ValueTask.FromCanceled(cancellationToken);
+
+        try
+        {
+            Copy(buffer.Span);
+            return ValueTask.CompletedTask;
+        }
+        catch (Exception exception)
+        {
+            return ValueTask.FromException(exception);
+        }
+    }
+
+    /// <inheritdoc />
     public override long Length
     {
         get
@@ -111,6 +158,127 @@ public sealed class ResizableByteWriter : Stream, IBufferWriter<byte>, IMemoryOw
     /// <inheritdoc />
     public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
+    /// <summary>
+    /// Appends everything that is left in a stream, straight into the buffer of this writer.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The limit is required, so that a sender cannot make the writer take as much memory as it likes. At most one
+    /// byte more than allowed is taken from the source, which shows that there is more. If the source can tell its
+    /// length, a longer one is refused before anything is read.
+    /// </para>
+    /// <para>
+    /// If this throws, for whatever reason, the writer holds what it held before the call. The source is not
+    /// disposed.
+    /// </para>
+    /// </remarks>
+    /// <param name="source">The stream to read to its end.</param>
+    /// <param name="maximumLength">The number of bytes that is allowed.</param>
+    /// <returns>The number of bytes that was appended.</returns>
+    /// <exception cref="StreamLimitExceededException">The stream holds more than <paramref name="maximumLength"/> bytes.</exception>
+    /// <exception cref="OverflowException">The stream holds more than fits in one array.</exception>
+    public int ReadFrom(Stream source, long maximumLength)
+    {
+        int start = PrepareToRead(source, maximumLength);
+        try
+        {
+            while (true)
+            {
+                int read = source.Read(ReserveForReading(start, maximumLength).Span);
+                if (read == 0) return FinishReading(start);
+                AcceptRead(read, start, maximumLength);
+            }
+        }
+        catch
+        {
+            CancelReading(start);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Appends everything that is left in a stream, straight into the buffer of this writer. Do not use the writer
+    /// until this has completed.
+    /// </summary>
+    /// <remarks><inheritdoc cref="ReadFrom" path="/remarks/node()" /></remarks>
+    /// <param name="source">The stream to read to its end.</param>
+    /// <param name="maximumLength">The number of bytes that is allowed.</param>
+    /// <param name="cancellationToken">Cancels the reading.</param>
+    /// <returns>The number of bytes that was appended.</returns>
+    /// <exception cref="StreamLimitExceededException">The stream holds more than <paramref name="maximumLength"/> bytes.</exception>
+    /// <exception cref="OverflowException">The stream holds more than fits in one array.</exception>
+    public async ValueTask<int> ReadFromAsync(Stream source, long maximumLength, CancellationToken cancellationToken = default)
+    {
+        int start = PrepareToRead(source, maximumLength);
+        try
+        {
+            while (true)
+            {
+                int read = await source.ReadAsync(ReserveForReading(start, maximumLength), cancellationToken).ConfigureAwait(false);
+                if (read == 0) return FinishReading(start);
+                AcceptRead(read, start, maximumLength);
+            }
+        }
+        catch
+        {
+            CancelReading(start);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Checks the arguments and makes room for the whole source if it can tell its length.
+    /// </summary>
+    /// <returns>Where the data of the source will start.</returns>
+    private int PrepareToRead(Stream source, long maximumLength)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentOutOfRangeException.ThrowIfNegative(maximumLength);
+        ThrowIfDisposed();
+        _available = 0;
+
+        long expected = Math.Min(maximumLength, FirstReadSize - 1);
+        if (source.CanSeek)
+        {
+            expected = Math.Max(0, source.Length - source.Position);
+            if (expected > maximumLength) throw new StreamLimitExceededException(maximumLength);
+        }
+
+        // One more, so that the read that finds the end does not have to grow the buffer.
+        Grow((int)Math.Min(expected + 1, int.MaxValue));
+        return _index;
+    }
+
+    /// <summary>
+    /// The free space, but at most one byte more than is still allowed.
+    /// </summary>
+    private Memory<byte> ReserveForReading(int start, long maximumLength)
+    {
+        Grow(1);
+        int free = _array!.Length - _index;
+        long allowed = maximumLength - (_index - start);
+        _available = allowed < free ? (int)allowed + 1 : free;
+        return new Memory<byte>(_array, _index, _available);
+    }
+
+    private void AcceptRead(int read, int start, long maximumLength)
+    {
+        Advance(read);
+        if (_index - start > maximumLength) throw new StreamLimitExceededException(maximumLength);
+    }
+
+    private int FinishReading(int start)
+    {
+        _available = 0;
+        return _index - start;
+    }
+
+    private void CancelReading(int start)
+    {
+        _index = start;
+        _available = 0;
+    }
+
     /// <inheritdoc />
     public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
@@ -129,6 +297,45 @@ public sealed class ResizableByteWriter : Stream, IBufferWriter<byte>, IMemoryOw
         ThrowIfDisposed();
         _index = 0;
         _available = 0;
+    }
+
+    /// <summary>
+    /// Hands the written bytes over to the caller without copying them, and leaves the writer empty.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The memory of the returned owner is exactly the written bytes. That differs from the writer itself, whose
+    /// <see cref="IMemoryOwner{T}.Memory"/> is the whole rented array, including the unused rest.
+    /// </para>
+    /// <para>
+    /// The writer can be used again at once and is independent of the owner: either can be disposed first. It
+    /// starts over like a new writer without an initial capacity, so the next write rents another array. Any
+    /// reservation is dropped, and spans or memory obtained from the writer earlier must no longer be used.
+    /// </para>
+    /// <para>
+    /// Disposing the owner returns the array to the pool of this writer. It may be disposed more than once and
+    /// from several threads. An owner that is never disposed does no harm: its array is garbage collected
+    /// instead of being reused.
+    /// </para>
+    /// <para>
+    /// If nothing has been written, the memory is empty, and an array the writer had already rented goes back to
+    /// the pool right away.
+    /// </para>
+    /// </remarks>
+    /// <returns>The owner of the written bytes. Its memory throws <see cref="ObjectDisposedException"/> once disposed.</returns>
+    /// <exception cref="ObjectDisposedException">The writer has been disposed.</exception>
+    public IMemoryOwner<byte> Detach()
+    {
+        ThrowIfDisposed();
+        var array = _array!;
+        var isEmpty = _index == 0;
+        var owner = new PooledArrayOwner<byte>(_pool, isEmpty ? [] : array, _index);
+
+        _array = [];
+        _index = 0;
+        _available = 0;
+        if (isEmpty) ReturnToPool(array);
+        return owner;
     }
 
     /// <summary>
@@ -184,25 +391,23 @@ public sealed class ResizableByteWriter : Stream, IBufferWriter<byte>, IMemoryOw
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// A positive <paramref name="sizeHint"/> returns exactly that many bytes. Zero returns all the free space.
+    /// </remarks>
     public Memory<byte> GetMemory(int sizeHint = 0)
     {
-        if (sizeHint == 0) sizeHint = DefaultSizeHint;
-        ThrowIfDisposed();
-        Grow(sizeHint);
-
-        _available = sizeHint;
-        return new Memory<byte>(_array, _index, sizeHint);
+        Reserve(sizeHint);
+        return new Memory<byte>(_array, _index, _available);
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// A positive <paramref name="sizeHint"/> returns exactly that many bytes. Zero returns all the free space.
+    /// </remarks>
     public Span<byte> GetSpan(int sizeHint = 0)
     {
-        if (sizeHint == 0) sizeHint = DefaultSizeHint;
-        ThrowIfDisposed();
-        Grow(sizeHint);
-
-        _available = sizeHint;
-        return new Span<byte>(_array, _index, sizeHint);
+        Reserve(sizeHint);
+        return new Span<byte>(_array, _index, _available);
     }
 
     /// <summary>
@@ -242,9 +447,30 @@ public sealed class ResizableByteWriter : Stream, IBufferWriter<byte>, IMemoryOw
     private void Copy(ReadOnlySpan<byte> items)
     {
         _available = 0; // Direct writes invalidate any outstanding reservation.
-        Grow(items.Length);
-        items.CopyTo(new Span<byte>(_array, _index, items.Length));
-        _index += items.Length;
+        ThrowIfDisposed();
+        var newIndex = checked(_index + items.Length);
+        if (newIndex <= _array!.Length)
+        {
+            items.CopyTo(new Span<byte>(_array, _index, items.Length));
+        }
+        else
+        {
+            var replaced = Expand(newIndex);
+            items.CopyTo(new Span<byte>(_array, _index, items.Length));
+            ReturnToPool(replaced); // Only now: items may be a slice of this very array.
+        }
+        _index = newIndex;
+    }
+
+    /// <summary>
+    /// Makes room for the caller's next write and records how much of it Advance may consume.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Reserve(int sizeHint)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(sizeHint);
+        Grow(sizeHint == 0 ? DefaultSizeHint : sizeHint);
+        _available = sizeHint == 0 ? _array!.Length - _index : sizeHint;
     }
 
     /// <summary>
@@ -256,17 +482,32 @@ public sealed class ResizableByteWriter : Stream, IBufferWriter<byte>, IMemoryOw
     {
         ThrowIfDisposed();
         var newIndex = checked(_index + size);
-        if (_array is not null && newIndex <= _array.Length) return;
+        if (newIndex <= _array!.Length) return;
 
-        var newSize = (int)BitOperations.RoundUpToPowerOf2((uint)newIndex);
-        var newBuffer = _pool.Rent(newSize);
-        var src = new Span<byte>(_array, 0, _index);
-        src.CopyTo(newBuffer);
+        ReturnToPool(Expand(newIndex));
+    }
 
-        if (_array is not null && _array.Length > 0)
-            _pool.Return(_array, RuntimeHelpers.IsReferenceOrContainsReferences<byte>());
-
+    /// <summary>
+    /// Moves the written data to an array with room for <paramref name="required"/> bytes.
+    /// </summary>
+    /// <returns>The replaced array, to pass to <see cref="ReturnToPool"/> once nothing reads from it.</returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private byte[] Expand(int required)
+    {
+        var replaced = _array!;
+        if (replaced.Length == 0) required = Math.Max(required, FirstCapacity);
+        var newBuffer = _pool.Rent(MathEx.PowerOfTwoCapacity(required));
+        new ReadOnlySpan<byte>(replaced, 0, _index).CopyTo(newBuffer);
         _array = newBuffer;
+        return replaced;
+    }
+
+    /// <summary>
+    /// Hands an array back to the pool, unless it is the empty one a new writer starts with.
+    /// </summary>
+    private void ReturnToPool(byte[] array)
+    {
+        if (array.Length > 0) _pool.Return(array);
     }
 
     /// <inheritdoc />
@@ -276,9 +517,9 @@ public sealed class ResizableByteWriter : Stream, IBufferWriter<byte>, IMemoryOw
 
         _disposed = true;
 
-        if (disposing && _array is { Length: > 0 })
+        if (disposing && _array is not null)
         {
-            _pool.Return(_array, RuntimeHelpers.IsReferenceOrContainsReferences<byte>());
+            ReturnToPool(_array);
         }
         _array = null;
         base.Dispose(disposing);

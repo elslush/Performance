@@ -14,20 +14,25 @@ A high-performance byte writer that implements `Stream` and `IBufferWriter<byte>
 Key features:
 - Implements `Stream` interface for compatibility with existing code
 - Implements `IBufferWriter<byte>` for efficient buffer management
+- `Append($"...")` writes interpolated text as UTF-8 without creating a string first
 - Uses array pooling for optimal memory reuse
 - Automatically grows buffers using power-of-two sizing strategy
 - Provides both `GetSpan()` and `GetMemory()` methods for efficient writing
 - Supports reset and dispose operations
+- `Detach()` hands the written bytes over to the caller without copying them
+- `ReadFrom()` and `ReadFromAsync()` read a whole stream straight into the buffer, up to a limit
 
 ### 2. ResizableSpanWriter<T>
 A generic version of the byte writer that works with any type `T`. Provides similar functionality to `ResizableByteWriter` but for any data type.
 
 Key features:
 - Generic type support
+- `Append($"...")` writes interpolated text to a writer of characters without creating a string first
 - Implements `IBufferWriter<T>` and `IMemoryOwner<T>` interfaces
 - Efficient memory management with array pooling
 - Automatic buffer growth with power-of-two sizing
 - Support for various write operations including single items, spans, and arrays
+- `Detach()` hands the written items over to the caller without copying them
 
 ### 3. SpanSplitEnumerator<T>
 A high-performance enumerator for splitting spans by a separator element. Designed to work with any type that implements `IEquatable<T>`.
@@ -37,8 +42,16 @@ Key features:
 - Efficient splitting of spans without creating intermediate arrays
 - Works with any comparable type
 - Supports both character and byte splitting
+- Reads 64 elements at a time when separators are close together
 
-### 4. WhitespaceSplitEnumerator
+### 4. SpanSplitAnyEnumerator<T>
+Splits on any of several separators, such as `,` `;` and `|`.
+
+Key features:
+- Zero-allocation enumeration
+- Reads 64 elements at a time when separators are ASCII and close together, however many there are
+
+### 5. WhitespaceSplitEnumerator
 A highly optimized enumerator for splitting strings on whitespace characters. Specifically designed for performance with Unicode whitespace handling.
 
 Key features:
@@ -47,7 +60,23 @@ Key features:
 - Zero-allocation enumeration
 - Optimized for common whitespace patterns
 
-### 5. Trimming Extensions
+### 6. ByteWhitespaceSplitEnumerator
+Splits bytes on ASCII whitespace, for text that has not been decoded, such as UTF-8 from a network or a serial port.
+
+Key features:
+- No decoding needed to find the tokens
+- Zero-allocation enumeration
+- Never cuts a UTF-8 character in half
+
+### 7. ReusableLinkedArrayBufferWriter
+A byte writer that adds pooled segments instead of growing one array, for large payloads. `ReusableLinkedArrayBufferWriterPool` keeps writers for reuse.
+
+Key features:
+- Never copies what was already written
+- Sends the data segment by segment with `WriteToAndResetAsync`
+- `AsReadOnlySequence()` and `AsStream()` read the data without copying it
+
+### 8. Trimming Extensions
 High-performance trimming extensions for memory and span operations that efficiently remove whitespace characters from the start and end of sequences.
 
 Key features:
@@ -56,6 +85,22 @@ Key features:
 - Fast start/end detection without allocating intermediate buffers
 - Extension methods for both Memory<byte> and ReadOnlySpan<byte> plus selective TrimStart support
 - Support for Trim and TrimStart operations
+
+### 9. CsvFieldEnumerator<T>
+Reads the fields of CSV text (RFC 4180) from UTF-8 bytes or characters.
+
+Key features:
+- Separators and line breaks between quotes stay in the field
+- Tells where records end, and copies fields with doubled quotes out unescaped
+- Zero-allocation enumeration, 64 elements at a time
+- Never throws on malformed text. A stray quote inside an unquoted field, as in `5" pipe,3`, protects separators up to the next quote, which differs from Excel
+
+### 10. LimitedReadStream
+Reads another stream up to a limit, for code that takes a `Stream` and would otherwise read whatever a sender sends.
+
+Key features:
+- Throws `StreamLimitExceededException` for a longer stream instead of quietly cutting it off
+- Takes at most one byte more than allowed from the source
 
 ## Why This Library Is Useful
 
@@ -75,8 +120,8 @@ using Performance.Buffers;
 using var writer = new ResizableByteWriter(initialCapacity: 1024);
 
 // Write individual bytes
-writer.Write((byte)1);
-writer.Write((byte)2);
+writer.WriteByte(1);
+writer.WriteByte(2);
 
 // Write byte arrays
 writer.Write(new byte[] { 3, 4, 5 });
@@ -113,6 +158,43 @@ var writtenItems = writer.WrittenSpan;
 Console.WriteLine($"Written {writtenItems.Length} items");
 ```
 
+### Handing Over a Writer's Buffer
+```csharp
+using System.Buffers;
+using Performance.Buffers;
+
+using var writer = new ResizableByteWriter();
+writer.Write(new byte[] { 1, 2, 3 });
+
+// The caller now owns the array, and nothing was copied. The writer is empty and can be used again.
+using IMemoryOwner<byte> result = writer.Detach();
+Console.WriteLine($"{result.Memory.Length} bytes"); // exactly what was written
+```
+
+### Reading a Stream
+```csharp
+using System.Text.Json;
+using Performance.Buffers;
+
+// All of it into memory, up to 1 MB
+using var body = new MemoryStream("[1, 2, 3]"u8.ToArray());
+using var writer = new ResizableByteWriter();
+try
+{
+    int length = writer.ReadFrom(body, maximumLength: 1_048_576);
+    Console.WriteLine($"{length} bytes");
+}
+catch (StreamLimitExceededException exception)
+{
+    Console.WriteLine($"More than {exception.MaximumLength} bytes"); // the writer is still empty
+}
+
+// Or as a stream, for code that reads one
+body.Position = 0;
+using var limited = new LimitedReadStream(body, maximumLength: 1_048_576);
+Console.WriteLine($"{JsonSerializer.Deserialize<int[]>(limited)!.Length} numbers");
+```
+
 ### SpanSplitEnumerator Usage
 ```csharp
 using Performance.Enumerators;
@@ -132,6 +214,33 @@ foreach (var segment in new SpanSplitEnumerator<byte>(data.AsSpan(), 0))
 }
 ```
 
+### SpanSplitAnyEnumerator Usage
+```csharp
+using Performance.Enumerators;
+
+foreach (var part in new SpanSplitAnyEnumerator<char>("a,b;c|d", ",;|"))
+{
+    Console.WriteLine($"Part: '{part}'");
+}
+```
+
+### ReusableLinkedArrayBufferWriter Usage
+```csharp
+using Performance.Buffers;
+
+var writer = ReusableLinkedArrayBufferWriterPool.Rent();
+writer.Write(new byte[1_000_000]);
+
+// Hand the data to code that takes a stream, without copying it to an array first
+using (var stream = writer.AsStream())
+{
+    stream.CopyTo(Stream.Null);
+}
+
+// Only now: this reuses the memory that the stream was reading
+ReusableLinkedArrayBufferWriterPool.Return(writer);
+```
+
 ### WhitespaceSplitEnumerator Usage
 ```csharp
 using Performance.Enumerators;
@@ -149,6 +258,33 @@ foreach (var token in new WhitespaceSplitEnumerator(input.AsSpan()))
 // Token: '.NET'
 ```
 
+### ByteWhitespaceSplitEnumerator Usage
+```csharp
+using System.Text;
+using Performance.Enumerators;
+
+foreach (var token in new ByteWhitespaceSplitEnumerator("Gi1/0/1  connected  trunk"u8))
+{
+    Console.WriteLine($"Token: '{Encoding.UTF8.GetString(token)}'");
+}
+```
+
+### CsvFieldEnumerator Usage
+```csharp
+using System.Text;
+using Performance.Enumerators;
+
+var fields = new CsvFieldEnumerator<byte>("port,note\nGi1/0/1,\"up, trunk\"\n"u8);
+while (fields.MoveNext())
+{
+    Console.Write(Encoding.UTF8.GetString(fields.Current));
+    Console.Write(fields.IsLastInRecord ? "\n" : " | ");
+}
+// Output:
+// port | note
+// Gi1/0/1 | up, trunk
+```
+
 ### Trimming Extensions Usage
 ```csharp
 using Performance.Extensions;
@@ -162,6 +298,20 @@ Console.WriteLine($"Trimmed length: {trimmed.Length}");
 Memory<byte> memory = new byte[] { 0x20, 0x09, 0x48, 0x65, 0x6C, 0x6C, 0x6F };
 Memory<byte> trimmedMemory = memory.TrimStart();
 Console.WriteLine($"Trimmed start length: {trimmedMemory.Length}");
+```
+
+### Appending Extensions Usage
+```csharp
+using System.Globalization;
+using Performance.Buffers;
+using Performance.Extensions;
+
+using var utf8 = new ResizableByteWriter();
+for (int port = 1; port <= 3; port++)
+{
+    utf8.Append(CultureInfo.InvariantCulture, $"port {port,2} rx {-3.29 * port:F2} dBm\n");
+}
+Console.WriteLine($"{utf8.Length} bytes of UTF-8");
 ```
 
 ## Benchmarks
